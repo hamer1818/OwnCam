@@ -7,6 +7,7 @@ use crate::discovery::Discovery;
 use crate::phone::{Phone, Status};
 use crate::photo;
 use crate::receiver::{EffectShared, FrameSlot};
+use crate::model_indir::{self, Durum as IndirmeDurumu};
 use crate::seg::effects::{
     Background, Settings as EffectSettings, KALITELI_KESKINLIK, VARSAYILAN_KESKINLIK,
 };
@@ -68,10 +69,46 @@ impl Default for EffectUi {
     }
 }
 
+/// Kaliteli agin agirlik dosyasinin adi (RVM'nin kendi surum adiyla ayni).
+pub const MODEL_DOSYASI: &str = "rvm_mobilenetv3_fp32.onnx";
+
+/// Secili ag icin olculen kenar sertligi. Iki agin ciktisi ayni sey degil
+/// (olasilik / alfa), dogru deger de ayni degil; ag degisince kaydirac da
+/// buna geliyor.
+pub fn onerilen_keskinlik(model: &Model) -> f32 {
+    match model {
+        Model::Hizli => VARSAYILAN_KESKINLIK,
+        Model::Kaliteli { .. } => KALITELI_KESKINLIK,
+    }
+}
+
+/// Agirliklarin kendiliginden arandigi dizin: `$XDG_DATA_HOME/owncam`, yoksa
+/// `~/.local/share/owncam`. Ikisi de yoksa `None`.
+pub fn model_veri_dizini() -> Option<std::path::PathBuf> {
+    let veri = match std::env::var_os("XDG_DATA_HOME") {
+        Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
+        _ => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
+    };
+    Some(veri.join("owncam"))
+}
+
+/// Dizinde agirlik dosyasi varsa yolu. Kullanicinin her acilista "ONNX sec"
+/// yapmasi gerekmesin diye: dosyayi bir kez standart yere koymak yetiyor.
+/// Agirlik depoda dagitilmiyor (GPL-3.0); bu yalnizca **var olan** dosyayi
+/// bulur.
+pub fn varsayilan_model_yolu(dizin: &std::path::Path) -> Option<String> {
+    let yol = dizin.join(MODEL_DOSYASI);
+    yol.is_file().then(|| yol.to_string_lossy().into_owned())
+}
+
 impl EffectUi {
     /// Baslangic efektini ortamdan al: `OWNCAM_EFFECT=bulanik|renk|foto`
     /// ve foto icin `OWNCAM_EFFECT_PHOTO=/yol/foto.jpg`. Arayuzden secim
     /// yapmadan da acilabilsin diye; testler de bunu kullaniyor.
+    ///
+    /// Ag: `OWNCAM_MODEL` verilmisse o; verilmemisse agirlik standart
+    /// dizinde duruyorsa kaliteli ag kendiliginden secilir (bkz.
+    /// [`varsayilan_model_yolu`]); hicbiri yoksa gomulu hizli ag.
     pub fn from_env() -> Self {
         let mut ui = Self::default();
         if let Ok(mode) = std::env::var("OWNCAM_EFFECT") {
@@ -82,7 +119,10 @@ impl EffectUi {
         }
         if let Ok(path) = std::env::var("OWNCAM_MODEL") {
             ui.model_path = path;
+        } else if let Some(path) = model_veri_dizini().as_deref().and_then(varsayilan_model_yolu) {
+            ui.model_path = path;
         }
+        ui.sharpness = onerilen_keskinlik(&ui.model());
         ui
     }
 
@@ -162,6 +202,8 @@ pub struct OwnCamApp {
     effect: EffectUi,
     effects: Arc<Mutex<EffectShared>>,
     photo_state: Arc<Mutex<String>>,
+    /// RVM agirliklarinin indirme durumu ("Ag" bolumundeki tus).
+    indirme: model_indir::Paylasilan,
     discovery: Discovery,
     /// Kesif bir telefon buldugunda kendiliginden baglan - ama yalnizca
     /// kullanici/parametre bir secim yapmamissa; secimi ezmeyelim.
@@ -281,6 +323,7 @@ impl OwnCamApp {
             effect,
             effects,
             photo_state: Arc::new(Mutex::new(String::new())),
+            indirme: Arc::new(Mutex::new(model_indir::Durum::Bekliyor)),
             discovery,
             // Elle adres verildiyse kesif secimi ezmesin.
             auto_connected: host_given,
@@ -477,12 +520,14 @@ impl OwnCamApp {
             );
             // Iki agin ciktisi ayni sey degil, bu yuzden dogru deger de ayni
             // degil: hizli ag olasilik uretiyor (sertlestir), RVM alfa
-            // uretiyor (sertlestirme).
+            // uretiyor (sertlestirme). Hizli agda agin "kisi" dedigi piksel
+            // her ayarda tamamen kisi kalir; kaydirac yalnizca silueti
+            // cevreleyen eski arka plan halkasinin genisligini degistirir.
             if self.effect.model() == Model::Hizli {
                 if self.effect.sharpness < 0.4 {
                     ui.small(format!(
-                        "dusuk deger hizli agda arka plani sacin icine sizdiriyor; \
-                         {VARSAYILAN_KESKINLIK:.2} civari onerilir"
+                        "dusuk deger silueti cevreleyen eski arka plan halkasini \
+                         genisletir; {VARSAYILAN_KESKINLIK:.2} civari onerilir"
                     ));
                 }
             } else if self.effect.sharpness > 0.3 {
@@ -508,6 +553,11 @@ impl OwnCamApp {
             }
         }
 
+        // Ag degistiyse kenar sertligi de o agin olculen degerine gelsin:
+        // kaydiracin anlami agla birlikte degisiyor (olasilik / alfa).
+        if self.effect.model() != onceki.1 {
+            self.effect.sharpness = onerilen_keskinlik(&self.effect.model());
+        }
         // Ayarlari isleyiciye ilet; acik/kapali ya da ag degistiyse alici
         // yeniden kurulmali - kalan ayarlar akisi kesmeden canli uygulaniyor.
         self.effects.lock().unwrap().settings = self.effect.settings();
@@ -531,7 +581,66 @@ impl OwnCamApp {
                 } else {
                     "hizli: gomulu kucuk ag, kaba maske"
                 });
+                // Indirme bitince dosyayi sec; ag degisince kaydirac da
+                // `effect_panel`de o agin degerine geliyor.
+                let indirme = self.indirme.lock().unwrap().clone();
+                let indiriliyor = matches!(
+                    indirme,
+                    IndirmeDurumu::Indiriliyor { .. } | IndirmeDurumu::Dogrulaniyor
+                );
+                match &indirme {
+                    IndirmeDurumu::Hazir(yol) => {
+                        self.effect.model_path = yol.to_string_lossy().into_owned();
+                        *self.indirme.lock().unwrap() = IndirmeDurumu::Bekliyor;
+                    }
+                    IndirmeDurumu::Indiriliyor { part } => {
+                        ui.small(format!("indiriliyor: {}", model_indir::ilerleme(part)));
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    IndirmeDurumu::Dogrulaniyor => {
+                        ui.small("dogrulaniyor (SHA-256)...");
+                        ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    }
+                    IndirmeDurumu::Hata(e) => {
+                        ui.colored_label(egui::Color32::from_rgb(200, 120, 60), e);
+                    }
+                    IndirmeDurumu::Bekliyor => {}
+                }
+
                 ui.horizontal(|ui| {
+                    // Tek tusla kurulum: agirlik standart dizinde yoksa indir,
+                    // varsa (kullanici gomuluye donmusse) yalnizca sec.
+                    if !kaliteli && !indiriliyor {
+                        if let Some(dizin) = model_veri_dizini() {
+                            match varsayilan_model_yolu(&dizin) {
+                                Some(yol) => {
+                                    if ui.button("Kaliteli agi kullan").clicked() {
+                                        self.effect.model_path = yol;
+                                    }
+                                }
+                                None => {
+                                    if ui
+                                        .button(format!(
+                                            "RVM'yi indir ({:.0} MB)",
+                                            model_indir::RVM_BOYUT as f64 / 1e6
+                                        ))
+                                        .on_hover_text(format!(
+                                            "{} -> {}",
+                                            model_indir::RVM_URL,
+                                            dizin.display()
+                                        ))
+                                        .clicked()
+                                    {
+                                        model_indir::baslat(
+                                            dizin,
+                                            MODEL_DOSYASI,
+                                            self.indirme.clone(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if ui.button("ONNX sec...").clicked() {
                         if let Some(path) = photo::pick_model() {
                             self.effect.model_path = path;
@@ -543,9 +652,17 @@ impl OwnCamApp {
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.effect.model_path)
-                        .hint_text("rvm_mobilenetv3_fp32.onnx yolu"),
+                        .hint_text(format!("{MODEL_DOSYASI} yolu")),
                 );
-                ui.small("RVM agirliklari ayri indiriliyor; bkz. README.");
+                match model_veri_dizini() {
+                    Some(dizin) => ui.small(format!(
+                        "RVM agirliklari depoda gelmiyor (GPL-3.0); tus dosyayi RVM'nin \
+                         surum sayfasindan {} altina indirir ve ozetini dogrular. Orada \
+                         durdugu surece acilista kendiliginden secilir.",
+                        dizin.display()
+                    )),
+                    None => ui.small("RVM agirliklari ayri indiriliyor; bkz. README."),
+                };
             });
     }
 
@@ -758,6 +875,32 @@ fn combo(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kaydiracin dogru degeri aga bagli; ikisi ayni olsaydi ayrim anlamsizdi.
+    #[test]
+    fn onerilen_keskinlik_aga_gore() {
+        assert_eq!(onerilen_keskinlik(&Model::Hizli), VARSAYILAN_KESKINLIK);
+        let rvm = Model::Kaliteli { yol: "x.onnx".into(), oran: 0.375 };
+        assert_eq!(onerilen_keskinlik(&rvm), KALITELI_KESKINLIK);
+        assert!(onerilen_keskinlik(&rvm) < onerilen_keskinlik(&Model::Hizli));
+    }
+
+    /// Agirlik standart dizinde duruyorsa bulunmali, yoksa gomulu ag kalmali.
+    #[test]
+    fn varsayilan_model_yolu_dosyaya_bakar() {
+        let dizin = std::env::temp_dir().join(format!("owncam-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dizin);
+        assert_eq!(varsayilan_model_yolu(&dizin), None, "dizin yokken yol donmemeli");
+        std::fs::create_dir_all(&dizin).unwrap();
+        assert_eq!(varsayilan_model_yolu(&dizin), None, "dosya yokken yol donmemeli");
+        let dosya = dizin.join(MODEL_DOSYASI);
+        std::fs::write(&dosya, b"x").unwrap();
+        assert_eq!(
+            varsayilan_model_yolu(&dizin).as_deref(),
+            Some(dosya.to_string_lossy().as_ref())
+        );
+        std::fs::remove_dir_all(&dizin).unwrap();
+    }
 
     /// Otomatik donus acikken donus gonderilmemeli - telefon geri alirdi.
     #[test]

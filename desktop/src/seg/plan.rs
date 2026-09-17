@@ -140,6 +140,10 @@ pub struct Plan {
     /// gecisi maske kapsamini buraya yaziyor; boylece yeni bir depolama
     /// tamponu baglamak gerekmiyor (sinir zaten 8'de).
     pub scratch_off: u32,
+    /// Kompozitin kareler arasinda tasidigi maske gecmisi; maskeyle ayni
+    /// olcude, arenanin en sonunda. Ag buraya hic dokunmuyor, yani icerigi
+    /// bir sonraki kareye kadar duruyor (bkz. `effects.wgsl` `mask_stabilize`).
+    pub history_off: u32,
     pub input_off: u32,
     /// Planin hangi girdi olcusu icin kuruldugu; teshis icin duruyor.
     #[allow(dead_code)]
@@ -569,6 +573,8 @@ pub fn build(graph: &Graph, input: Shape) -> Result<Plan, String> {
 
     let scratch_off = b.arena_len as u32;
     b.arena_len += SCRATCH;
+    let history_off = b.arena_len as u32;
+    b.arena_len += output_shape.len();
 
     Ok(Plan {
         steps: b.steps,
@@ -577,6 +583,7 @@ pub fn build(graph: &Graph, input: Shape) -> Result<Plan, String> {
         constants: b.constants,
         states: b.states,
         scratch_off,
+        history_off,
         input_off,
         input_shape: input,
         outputs,
@@ -1092,6 +1099,9 @@ mod tests {
             cikti_son
         );
         assert!(p.scratch_off as usize + SCRATCH <= p.arena_len);
+        // Maske gecmisi de agin hicbir tensoruyle cakismamali ve arenaya sigmali.
+        assert!(p.history_off as usize >= p.scratch_off as usize + SCRATCH);
+        assert!(p.history_off as usize + p.output_shape.len() <= p.arena_len);
     }
 
     /// Derinlemesine evrisimler grup sayisi kanal sayisina esit olarak gelmeli.

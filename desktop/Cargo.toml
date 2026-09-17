@@ -1,6 +1,6 @@
 [package]
 name = "owncam"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Telefonu webcam'e ceviren OwnCam masaustu uygulamasi"
 license = "MIT"
@@ -23,6 +23,7 @@ ureq = { version = "2", default-features = false }
 wgpu = "23"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3

@@ -3,9 +3,17 @@
 Telefon kamerasini WiFi uzerinden Linux'ta sanal webcam yapan uygulama.
 [telefon-kamera-plani.md](telefon-kamera-plani.md) Faz 0 uygulamasi.
 
-**Kurmak icin:** [surumler sayfasindan](https://github.com/hamer1818/OwnCam/releases)
-APK'yi ve Linux arsivini indir, [KURULUM.md](KURULUM.md)'yi izle. Sifirdan
-kurulum, kullanim ve sorun giderme orada.
+**Kurmak icin** - PC'de tek komut:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hamer1818/OwnCam/main/linux/kur.sh | bash
+```
+
+Paketleri kurar, sanal kamerayi tanimlar, son surumu indirip dogrular ve
+uygulamayi menuye ekler. Telefona
+[surumler sayfasindan](https://github.com/hamer1818/OwnCam/releases) APK'yi
+kur (kopyalayip ac ya da `adb install -r`). Ayrintilar, kullanim ve sorun
+giderme [KURULUM.md](KURULUM.md)'de.
 
 ```
 Android 10                                    Linux (CachyOS)
@@ -48,7 +56,10 @@ bolum 9'daki kronometre yontemi duruyor.
 | Yeniden baglanma | test edildi: baglanti kopunca 1 s'de toparliyor |
 | Cihaz etiketi | config yazildi, modul yeniden yuklendiginde "OwnCam" olacak |
 
-## Kurulum
+## Kaynaktan calistirma (gelistirici)
+
+Son kullanici icin yukaridaki tek komut yeterli; bu bolum depodan derleyip
+calistirmak isteyenler icin.
 
 ### 1. Telefon
 
@@ -114,8 +125,13 @@ Sag paneldeki **Arka plan** bolumunden secilir:
 | Duz renk | arkasi secilen renkle doldurulur |
 | Fotograf | arkasina secilen foto konur (kadraji kaplayacak sekilde) |
 
-**Kenar sertligi** kaydiraci maskenin gecisini ayarliyor: dusuk deger sac gibi
-ince yapilarda daha dogru, yuksek deger daha keskin bir kesim veriyor.
+**Kenar sertligi** kaydiraci silueti cevreleyen gecis bandinin genisligini
+ayarliyor. Hizli agda agin "kisi" dedigi piksel her ayarda oldugu gibi kalir -
+yuz ya da sac arka plan rengine boyanmaz; dusuk deger kenarda eski arka
+plandan ince bir halka birakir, yuksek deger daha keskin bir kesim verir.
+Maske kareler arasinda da sakinlestiriliyor: emin olunan pikseller aninda
+guncellenir, kararsiz olanlar bir onceki kareye yaslanir; hareket gecikmez,
+kenardaki yanip sonme azalir.
 
 Efekt ekran kartinda kosuyor — bu sistemde kare basina 2,1 ms. Islemcide ayni
 is 32 ms surerdi, yani 30 fps butcesini tek basina doldururdu; olcum ve gerekce
@@ -131,9 +147,28 @@ duragan.
 Agirliklari depoya koyamiyoruz — RVM **GPL-3.0**, OwnCam MIT — bu yuzden
 dosyayi kendiniz indiriyorsunuz:
 
-1. RVM'nin surumler sayfasindan `rvm_mobilenetv3_fp32.onnx` (15 MB) indirin.
-2. Uygulamada **Arka plan > Ag > ONNX sec...** ile gosterin.
-   (Ya da `OWNCAM_MODEL=/yol/rvm_mobilenetv3_fp32.onnx` ile baslatin.)
+Uygulamada **Arka plan > Ag > "RVM'yi indir (15 MB)"** tusuna basin. Dosya
+RVM'nin kendi surum sayfasindan `~/.local/share/owncam/` altina iner, SHA-256
+ozeti dogrulanir (bozuk ya da yarim dosya hicbir zaman secilmez) ve ag hemen
+secilir. Orada durdugu surece uygulama her acilista kaliteli agi
+**kendiliginden** kullanir; silinirse ayni tus geri getirir. Tus `curl`
+kullanir.
+
+Elle yapmak isteyenler icin ayni sey:
+
+```bash
+mkdir -p ~/.local/share/owncam
+curl -L -o ~/.local/share/owncam/rvm_mobilenetv3_fp32.onnx \
+  https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx
+```
+
+(Baska bir yerdeki dosya icin **ONNX sec...** ya da
+`OWNCAM_MODEL=/yol/dosya.onnx`.)
+
+Hizli agin sinirini bilerek secin: yuzun kareyi doldurdugu, asagidan bakan ya
+da duz duvar onundeki karelerde yanaklarda ve sakalda arka plan rengi lekeler
+birakiyor - ag o pikseller icin "kisi degil" diyor ve bunu hicbir harmanlama
+duzeltemiyor. Toplanti icin kullanacaksaniz kaliteli ag gerekir.
 
 Bedeli olculdu: 1280x720'de kare basina 13,7 ms (hizli agda 1,9 ms). Butce
 33 ms, yani hala rahat siginiyor — canli olcumde sanal kamera 29,5 fps ve

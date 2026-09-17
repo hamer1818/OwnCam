@@ -76,6 +76,21 @@ what `systemctl --user` runs.
 The bash and Kotlin sides have no tests; verification there is measurement
 (see Diagnostics). The Rust side is tested.
 
+End-user installation and releases:
+
+```bash
+linux/kur.sh                       # one-command installer (also works via curl | bash)
+OWNCAM_KEYSTORE_PAROLA=… ./yayin.sh 0.2.0 [--yayinla]   # archive + signed APK (+ gh release)
+```
+
+`kur.sh` installs packages and v4l2loopback (sudo), downloads the latest
+release archive from GitHub, checks it against `SHA256SUMS`, and installs
+into `~/.local` through `kur-masaustu.sh` + `install.sh`. Run from inside the
+repo or an extracted archive it uses the files next to it instead of
+downloading. `yayin.sh` refuses to build without the signing key and checks
+the APK's certificate against the pinned fingerprint before packaging;
+release notes live in `yayin-notlari/<version>.md` and `dist/` is ignored.
+
 ## Architecture
 
 ```
@@ -121,6 +136,27 @@ Segmentation, Apache-2.0, 462 KB, embedded. **Kaliteli** is Robust Video
 Matting — GPL-3.0, so the weights are **not in this repo and must not be**;
 the code takes a path (`OWNCAM_MODEL`, or the UI's "Ag" section) to a file the
 user downloads. Do not add those weights to `assets/` or `include_bytes!` them.
+If the file sits at `$XDG_DATA_HOME/owncam/rvm_mobilenetv3_fp32.onnx`
+(`~/.local/share/owncam/` by default) the app selects it at startup
+(`app::varsayilan_model_yolu`) and sets the sharpness to `KALITELI_KESKINLIK`;
+switching networks in the UI resets the slider the same way, because the
+slider means different things for a probability and an alpha.
+
+The "RVM'yi indir" button (`desktop/src/model_indir.rs`) fetches that file
+from RVM's own GitHub release into the data dir — the user downloads it, we
+never ship it, which is what keeps the licences apart. Transport is a `curl`
+subprocess (ureq is built without TLS on purpose; same reasoning as zenity
+instead of `rfd`), the SHA-256 of the v1.0.0 file is pinned in `RVM_SHA256`,
+and the file is renamed into place only after the hash matches, so a partial
+or tampered download can never be selected as a model. `gercek_indirme` is
+an `#[ignore]`d test that does the real download; run it if the URL or the
+hash ever changes.
+
+The fast model is not good enough for a meeting from a phone lying on the
+desk — a low-angle close-up against a flat ceiling leaves background-coloured
+holes in the cheeks and beard (seen on the user's own frame, 2026-09-17), and
+that is the net saying "not a person", which no compositing can undo. RVM on
+the same kind of frame cuts cleanly. The honest default for that use is RVM.
 
 RVM is a recurrent matting network: full-resolution alpha plus a foreground
 estimate, with four hidden states carried between frames. Measured on this
@@ -196,14 +232,51 @@ must not treat them alike.** MediaPipe emits `P(person)` — a probability;
 RVM emits an alpha. Blending a probability as if it were transparency makes
 every pixel the net is unsure about semi-transparent, so the background colour
 bleeds *into* the subject (reported as "the black is spilling onto my head").
-Measured on a real 1280x720 frame, translucent band as a share of the
-subject's area: sharpness 0.35 → **17.3%**, 0.70 → 7%, 0.90 → 3.3% (but 0.90
-staircases the edge). Hence `VARSAYILAN_KESKINLIK = 0.70` for the fast model
-and `KALITELI_KESKINLIK = 0.15` for RVM, where hardening destroys real hair.
+Sharpening the band helped (translucent share of the subject: sharpness 0.35 →
+**17.3%**, 0.70 → 7%, 0.90 → 3.3% but staircased), which is where
+`VARSAYILAN_KESKINLIK = 0.70` comes from — but it was not enough, and the
+second report ("black covering my face") led to three changes, all in
+`seg/effects.rs` + `effects.wgsl` and all measured with `kararlilik_olcumu`
+on seven real portraits:
 
-Raising `OWNCAM_SEG_BOYUT` also narrows the band (17.3% → 6.7% at 384 on that
-frame) but it is scene-dependent and already measured as a trade — sharpness
-is the safe lever, so the default input size stayed 256.
+- **The transition band sits *below* 0.5 for the probability model, not around
+  it.** `edge_band` returns `(0.5 − width, 0.5)` for the fast model: every pixel
+  the net calls "person" (p ≥ 0.5) stays fully opaque and the feather only runs
+  outward, into the old background. The symmetric band `(0.336, 0.664)` it
+  replaced darkened every pixel the net was 50–66% sure about — under poor
+  light that is the face itself. Subject pixels darkened, as a share of the
+  silhouette: 0.27–2.10% → **0.00%**; the halo of old background outside the
+  silhouette grew by 0.1–0.7 points. For RVM the band stays symmetric
+  (`KALITELI_KESKINLIK = 0.15`), because there hardening destroys real hair.
+  Sharpness now only sets the band's *width*.
+- **The mask is stabilised across frames** (`mask_stabilize`, the formula of
+  MediaPipe's own `SegmentationSmoothingCalculator`): where the new mask is
+  confident it passes through unchanged; where it is uncertain (near 0.5) it
+  leans on the previous mask with weight `ZAMANSAL_KARARLILIK = 0.7`.
+  Confident changes propagate instantly, so motion does not lag — only flicker
+  is damped. The previous mask lives at `Plan::history_off` in the arena and
+  `Processor::reset` (called on every reconnect) makes the next frame ignore
+  it. RVM skips this; its recurrent state already does the job.
+- **The network input is downscaled by area averaging**, not bilinear
+  sampling. At 1280x720 → 256 each network pixel covers 5x2.8 source pixels
+  and bilinear looked at four of them, passing sensor and H.264 noise straight
+  through (`alan_ortalamasi_ince_deseni_ortalar` pins this).
+
+Together, on 16-frame sequences with sub-pixel jitter and ±2/255 noise, pixels
+crossing the 0.5 threshold per frame fell about **4x** (0.31% → 0.07% on a
+typical frame; the area filter alone is worth ~15%, stabilisation the rest).
+The earlier "no flicker, no smoothing needed" conclusion came from a *static*
+frame with noise only — a lower bound; real motion was 5–8x above it.
+
+Neither change helps a *persistent* hole (the net simply unsure about a dark
+cheek): at 0.3x brightness the hole share inside the silhouette stayed the
+same across all four combinations. That is the model's limit; the answer is
+RVM, not more filtering.
+
+Raising `OWNCAM_SEG_BOYUT` also narrows the uncertain band (with the old
+symmetric metric: 17.3% → 6.7% at 384 on one frame) but it is scene-dependent
+and already measured as a trade — sharpness is the safe lever, so the default
+input size stayed 256.
 
 The composite writes **YUV420 directly**, not RGBA: readback drops from 4 to 1.5 bytes per
 pixel and the second ffmpeg passes bytes through instead of converting. Measured A/B on the

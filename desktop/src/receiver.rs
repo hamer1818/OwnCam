@@ -228,6 +228,12 @@ fn run(
             None
         };
 
+        // Yeni baglanti: onceki akisin maske gecmisi bu kareler icin
+        // anlamsiz, sifirdan basla.
+        if let Some(p) = processor.as_mut() {
+            p.reset();
+        }
+
         let (pw, ph) = config.preview_size();
         let (fw, fh) = config.frame;
         let mut buffer = if with_effects {

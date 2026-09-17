@@ -139,24 +139,34 @@ Secenekler, ucu de denenmedi:
   Karari degistirecek sey: kenar kalitesinin gercek kullanimda yetmedigi
   gorulurse, ya da ikili boyutu sarti gevserse.
 
-### 3.2 Zamansal kararlilik — OLCULDU, is cikmadi
+### 3.2 Zamansal kararlilik — EKLENDI (2026-09-17; sabit kare olcumu yaniltmisti)
 
-Maske kare kare bagimsiz uretiliyor. Titreyip titremedigi olculdu
-(`cargo test --release maske_titremesi -- --ignored --nocapture`): ayni kareye
-kare basina bagimsiz algilayici gurultusu eklenip ardisik maskeler
-karsilastirildi.
+Ilk olcum sabit kareye gurultu bindiriyordu
+(`cargo test --release maske_titremesi -- --ignored --nocapture`):
 
 | Gurultu | Ardisik maske farki (ort) | 0,5 esigini atlayan piksel |
 |---|---|---|
 | ±1/255 | 0,00031 | %0,017 |
 | ±3/255 | 0,00079 | %0,055 |
 
-%0,055, 256x256'lik maskede ~36 piksel demek. **Gozle gorulur titreme yok,
-zamansal yumusatma eklenmedi** — eklemek gecikmeye bir kare bindirirdi ve
-karsiliginda olculebilir bir kazanc yok.
+Sonuc "titreme yok, yumusatma gereksiz"di. "Alt sinir" notu dogruydu ama
+yeterince ciddiye alinmadi: yedi gercek portrede piksel alti kayma (±1,5 px)
+ve ±2/255 gurultuyle olculunce (`kararlilik_olcumu`) esik atlayan piksel
+kare basina **%0,25-0,70** cikti - sabit karenin 5-8 kati. Bu, yuzun kenarinda
+siyah lekelerin yanip sonmesi demek ve kullanicinin sikayetiyle ortusuyor.
 
-Not: bu bir **alt sinir**. Gercek bir dizide harekete bagli degisim de olur,
-ama o istenen degisim; titreme degil.
+Eklenen sey MediaPipe'in kendi `SegmentationSmoothingCalculator` formulu
+(`effects.wgsl` `mask_stabilize`): yeni maske emin oldugu yerde oldugu gibi
+gecer, kararsiz oldugu yerde (0,5 civari) onceki maskeye 0,7 agirlikla
+yaslanir. Gecikme endisesi bosa cikti: emin pikseller aninda guncellendigi
+icin hareket gecikmiyor, yalnizca kararsizlik sakinliyor. Onceki maske
+arenanin sonunda (`Plan::history_off`), her yeni baglantida sifirlaniyor.
+RVM'de kapali - gizli durumu zaten ayni isi yapiyor.
+
+Yaninda agin girdisi iki dogrusal ornekleme yerine alan ortalamasiyla
+kuculuyor (bkz. 3.6). Tipik karede esik atlayan piksel %0,307 -> **%0,072**;
+yedi karenin hepsinde 3,5-4,5 kat dusus. Kalici deliklere (kotu isikta agin
+emin olamadigi yanak) care degil - o modelin siniri, cevabi RVM.
 
 ### 3.3 Efektin islemci bedeli — YUV420 ile %37 dustu
 
@@ -232,6 +242,40 @@ boru hatti da oyle yapiyor.
 yapilsa kaliteyi dusurecekti.
 
 `cargo test --release girdi_hazirlama -- --ignored --nocapture`
+
+**Ek (2026-09-17): kucultme filtresi degisti, ezme kaldi.** 1280x720'yi 256'ya
+indirirken her ag pikseline 5x2,8 kaynak piksel dusuyor; iki dogrusal
+ornekleme bunlarin dordune bakiyordu, yani algilayici ve H.264 gurultusu
+girdiye oldugu gibi geciyordu. Artik kesirli agirlikli **alan ortalamasi**
+(`effects.wgsl` `area_sample`). Tek basina titremeyi %15 civari dusuruyor;
+buyutmede ve 256x256 girdide iki dogrusal yola dusuyor, o yuzden referans
+demirbas testi etkilenmiyor. Ince deseni gercekten ortaladigi
+`alan_ortalamasi_ince_deseni_ortalar` ile sabit.
+
+### 3.8 Kenar bandinin yeri — DEGISTI (2026-09-17)
+
+Keskinlik 0,70 sacin icine sizmayi azaltmisti ama "siyah yuzume kapliyor"
+sikayeti surdu. Sebep bandin **yeri**: `smoothstep` 0,5'in cevresinde
+(0,336-0,664) durdugu surece agin %50-66 emin oldugu her piksel kismen arka
+plan rengine boyaniyor - ve kotu isikta o pikseller yuzun kendisi.
+
+Hizli agda band artik 0,5'in **altinda** (`edge_band`: `(0,5 - genislik, 0,5)`).
+Agin "kisi" dedigi piksel her keskinlikte tamamen kisi; gecis yalnizca
+disari, eski arka plana dogru. Keskinlik yalnizca bandin genisligini
+belirliyor. Yedi gercek portrede (`kararlilik_olcumu`, siluet alanina gore):
+
+| | kisi icinde kararan | disarida sizan halka |
+|---|---|---|
+| eski band (0,336-0,664) | %0,27 - %2,10 | %0,30 - %2,52 |
+| yeni band (0,322-0,500) | **%0,00** | %0,39 - %3,21 |
+
+Halka 0,1-0,7 puan buyudu; siyah arka planda gozle secilmiyor (kompozitler
+karsilastirildi: eski bandda sacin ustunde koyu bir cerceve var, yenisinde
+sac telleri duruyor). RVM'de band simetrik kaldi, orada alfa gercek.
+
+`olasilik_maskesinde_yari_ustu_tamamen_kisi` bunu sabitliyor: agi kosturmadan
+arenaya 0..1 giden bir maske yazip kompozitin 0,5 ustunu hic karartmadigini
+dogruluyor.
 
 ### 3.5 Kilavuzlu maske buyutme — DENENDI, geri alindi
 
@@ -351,6 +395,12 @@ onermeden once gerekcenin degistigini goster.
   `owncam-calibrate.sh`.
 - **Hazir cikarim kutuphanesi (tract/ort) ile segmentasyon.** Olculdu:
   islemcide 32 ms (30 fps butcesi 33 ms) ve ikiliye +35 MB.
+- **RVM agirliklarini depoya ya da ikiliye koymak.** RVM GPL-3.0, OwnCam
+  MIT; agirligi dagitmak lisanslari karistirir. "Baskasinda da ayni sorun
+  olmasin" istegi (2026-09-17) baska turlu karsilandi: uygulamadaki
+  "RVM'yi indir" tusu dosyayi RVM'nin kendi surum sayfasindan kullanicinin
+  `~/.local/share/owncam` dizinine indirip SHA-256 ile dogruluyor ve orada
+  durdugu surece acilista kendiliginden seciyor (`desktop/src/model_indir.rs`).
 
 ---
 
@@ -364,9 +414,10 @@ Yukaridaki maddelerin cogu kapandi. Acik kalanlar ve **neden** acik kaldiklari:
 | 2.2 kilitlenme | **gercek telefonda dogrulandi**, kapandi |
 | 2.3 dayaniklilik | **olculdu**: 30 dk, 0 dusen kare, termal kisma yok |
 | 3.1 model kapsami | uyari eklendi; RVM secenek olarak eklendi (asagida) |
-| 3.2 titreme | olculdu, is cikmadi |
+| 3.2 titreme | **eklendi**: gercek dizide 5-8 kat fazlaydi, sakinlestirme + alan ortalamasi 4 kat dusurdu |
 | 3.3 islemci bedeli | YUV420 ile %15,5 -> %9,7 |
 | 3.4 reduce_mean | paralellestirildi, 1,99 -> 1,35 ms |
+| 3.8 kenar bandi | 0,5'in altina alindi: kisinin icinde kararan piksel %0 |
 | 5. odak kilidi | bitti; lensin yerinde durdugu elle bakilmali |
 | 5. uyarlanabilir bit hizi | bitti, cihazda dogrulandi |
 | 5. tepsi simgesi, AUR paketi | bilerek yapilmadi |

@@ -91,6 +91,15 @@ Olculen fark:
   bandin kisinin alanina orani): kenar sertligi 0,35'te **%17,3**, 0,70'te
   %7, 0,90'da %3,3. Bu yuzden varsayilan sertlik 0,70 — RVM'de ise 0,15
   onerilir, cunku orada sertlestirmek gercek sac tellerini yok eder.
+- **Bandin yeri.** Sertlestirmek yetmedi: band 0,5'in **cevresinde** durdugu
+  surece agin %50-66 emin oldugu her piksel kismen arka plan rengine
+  boyaniyordu ve kotu isikta o pikseller yuzun kendisiydi ("siyah yuzume
+  kapliyor"). Hizli agda band artik 0,5'in **altinda** (`edge_band`): agin
+  "kisi" dedigi piksel her ayarda tamamen kisi, gecis yalnizca disari, eski
+  arka plana dogru. Yedi gercek portrede (`kararlilik_olcumu`), siluet
+  alanina gore: kisinin icinde kararan piksel %0,27-2,10'dan **%0,00**'a,
+  disaridaki eski arka plan halkasi 0,1-0,7 puan buyudu. RVM'de band simetrik
+  kaldi; orada 0,5'in ustunu de sertlestirmemek gerekiyor.
 - **Kenar.** Hizli ag saci kesiyor ve kenarda yeni arka planin rengiyle bir
   hale birakiyor; RVM sac tellerini ve kulaklik kablosunu koruyor. RVM'nin
   `fgr` ciktisi kompozitte kullaniliyor - maskeleme ile matting'in farki bu:
@@ -99,6 +108,27 @@ Olculen fark:
   maske farki olculdu, ikisi de kare cozunurlugune buyutulerek: hizli
   0,00045, RVM 0,00025. Gercek ama olculu bir kazanc - RVM'nin asil ustunlugu
   kenar kalitesi.
+
+  Bu olcum **sabit** kareyleydi ve alt sinirdi. Gercek portrelere piksel alti
+  kayma + gurultu bindirilince hizli agin titremesi 5-8 kat ustune cikti;
+  onun icin iki sey eklendi (RVM'de ikisi de kapali, gizli durumu zaten var):
+  maske kareler arasinda **sakinlestiriliyor** (`mask_stabilize`, MediaPipe'in
+  kendi `SegmentationSmoothingCalculator` formulu: emin piksel aninda gecer,
+  kararsiz piksel oncekine 0,7 agirlikla yaslanir - hareket gecikmez) ve agin
+  girdisi iki dogrusal ornekleme yerine **alan ortalamasiyla** kuculuyor
+  (5x2,8 kaynak pikselin dordune bakmak yerine hepsine). Tipik bir karede,
+  16 karelik dizide kare basina 0,5 esigini atlayan piksel:
+
+  | Kucultme | Sakinlestirme | Esik atlayan | Siluet icinde atlayan |
+  |---|---|---|---|
+  | iki dogrusal | kapali (eski) | %0,307 | %0,245 |
+  | alan | kapali | %0,260 | %0,212 |
+  | iki dogrusal | 0,7 | %0,097 | %0,076 |
+  | **alan** | **0,7 (yeni)** | **%0,072** | **%0,064** |
+
+  Kalici bir delige (agin karanlik yanaktan emin olamamasi) ikisi de care
+  degil: kare 0,3'e karartilinca siluet icindeki delik orani dort
+  yapilandirmada da ayni kaldi. O sinir modelin; cevabi RVM.
 - **Hiz.** Canli, telefon 1280x720 @ 30 fps: sanal kamera 29,5 fps, uygulama
   %5 islemci. Tam cozunurlukte RVM kare hizini dusurmuyor.
 

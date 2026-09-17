@@ -22,3 +22,5 @@ __pycache__/
 # Gecici
 *.rgba
 *.log
+# yayin.sh ciktisi
+dist/

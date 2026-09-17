@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# `kur-masaustu.sh`in yazdigi her seyi geri alir. Ayarlar ve arka plan
-# fotograflari kullanicinin kendi dosyalari; onlara dokunulmuyor.
+# `kur-masaustu.sh`in yazdigi her seyi geri alir. Ayarlar, arka plan
+# fotograflari ve indirilen ag agirliklari (~/.local/share/owncam) kullanicinin
+# kendi dosyalari; onlara dokunulmuyor.
 set -euo pipefail
 
 bin_dizin="$HOME/.local/bin"
@@ -19,3 +20,7 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 &&
     gtk-update-icon-cache -f -t "$simge_dizin" 2>/dev/null || true
 
 echo "OwnCam masaustu girdisi kaldirildi."
+if [ -d "$HOME/.local/share/owncam" ]; then
+    echo "Indirilen ag agirliklari duruyor: $HOME/.local/share/owncam"
+    echo "(istemiyorsan: rm -r ~/.local/share/owncam)"
+fi

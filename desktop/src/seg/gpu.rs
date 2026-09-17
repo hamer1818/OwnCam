@@ -475,6 +475,19 @@ impl Segmenter {
         self.plan.scratch_off
     }
 
+    /// Onceki karenin maskesi; kompozit kareler arasinda kararlilik icin
+    /// kullaniyor. Ag bu bolgeye dokunmuyor.
+    pub fn history_offset(&self) -> u32 {
+        self.plan.history_off
+    }
+
+    /// Agin ciktisi gercek bir **alfa** mi (RVM'nin `pha`si), yoksa "bu
+    /// piksel kisi mi" **olasiligi** mi (selfie modeli)? Ikisi ayni sey degil
+    /// ve kompozit ikisini farkli harmanliyor.
+    pub fn mask_is_alpha(&self) -> bool {
+        self.plan.output("pha").is_some()
+    }
+
     pub fn mask_shape(&self) -> Shape {
         self.plan.output_shape
     }

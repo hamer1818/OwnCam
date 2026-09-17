@@ -19,7 +19,9 @@ done
 install -m 644 "$SRC/owncam.service" "$UNIT/owncam.service"
 echo "kuruldu: $UNIT/owncam.service"
 
-systemctl --user daemon-reload
+# systemd yoksa (ya da kullanici oturumu disinda) servis kaydi atlanir;
+# betikler yine kurulur.
+command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null || true
 
 cat <<'EOF'
 

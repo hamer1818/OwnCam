@@ -36,6 +36,20 @@ struct Params {
     // Arenada agin on plan tahmini (RVM `fgr`); 0 ise yok. Tam cozunurlukte
     // NCHW duruyor, yani kare indeksiyle dogrudan adreslenebiliyor.
     fgr_off: u32,
+    // Maske -> alfa gecis bandi (bkz. `composite`). Rust tarafi hesapliyor:
+    // olasilik ureten agda band 0,5'in altinda, alfa ureten agda cevresinde.
+    edge_lo: f32,
+    edge_hi: f32,
+    // Zamansal kararlilik: onceki maskenin kararsiz piksellere katilma
+    // orani (0 kapali). Arenada onceki maskenin yeri `history_off`.
+    stabilize: f32,
+    history_off: u32,
+    // Agin girdisini kucultme yontemi: 0 iki dogrusal, 1 alan ortalamasi.
+    input_filter: u32,
+    // Uniform yapinin boyu 16'nin kati olmali.
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> arena: array<f32>;
@@ -80,6 +94,47 @@ fn sample_frame(u: f32, v: f32) -> vec4<f32> {
 
 // ---- 1) kareyi agin girdisine cevir (NCHW f32, 256x256, 0..1) -----------
 
+/// Agin girdi pikseli icin karenin **alan ortalamasi**.
+///
+/// 1280x720'yi 256x256'ya indirmek her ag pikseline 5x2,8 kaynak piksel
+/// dusurmek demek. Iki dogrusal ornekleme bunlarin yalnizca dordune bakiyor:
+/// algilayici gurultusu ve H.264 blok gurultusu oldugu gibi girdiye geciyor,
+/// ince desenler ortusuyor (aliasing) ve ag her karede biraz farkli bir
+/// goruntu goruyor. Kaynak pikselin ag pikseline dusen **kesirli** payiyla
+/// agirlikli ortalama alinca girdi kareler arasinda sakinlesiyor; maskenin
+/// titremesi de onunla birlikte dusuyor (olcum icin `effects.rs`).
+///
+/// Buyutmede (ag girdisi kareden buyukse) alan ortalamasinin anlami yok,
+/// iki dogrusal ornekleme kaliyor - 256x256'lik referans demirbasi da bu
+/// yoldan geciyor, yani dogruluk testi bundan etkilenmiyor.
+fn area_sample(x: u32, y: u32) -> vec3<f32> {
+    let sx = f32(p.width) / f32(p.net_w);
+    let sy = f32(p.height) / f32(p.net_h);
+    if (p.input_filter == 0u || sx <= 1.0 || sy <= 1.0) {
+        return sample_frame((f32(x) + 0.5) / f32(p.net_w), (f32(y) + 0.5) / f32(p.net_h)).rgb;
+    }
+    let x0 = f32(x) * sx;
+    let x1 = x0 + sx;
+    let y0 = f32(y) * sy;
+    let y1 = y0 + sy;
+    let ix0 = u32(floor(x0));
+    let ix1 = min(u32(ceil(x1)), p.width);
+    let iy0 = u32(floor(y0));
+    let iy1 = min(u32(ceil(y1)), p.height);
+    var acc = vec3<f32>(0.0);
+    var wsum = 0.0;
+    for (var yy = iy0; yy < iy1; yy = yy + 1u) {
+        let wy = min(f32(yy + 1u), y1) - max(f32(yy), y0);
+        for (var xx = ix0; xx < ix1; xx = xx + 1u) {
+            let wx = min(f32(xx + 1u), x1) - max(f32(xx), x0);
+            let w = wx * wy;
+            acc = acc + unpack(frame[yy * p.width + xx]).rgb * w;
+            wsum = wsum + w;
+        }
+    }
+    return acc / max(wsum, 1e-6);
+}
+
 @compute @workgroup_size(64)
 fn to_network_input(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -89,10 +144,42 @@ fn to_network_input(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = idx / p.net_w;
     // Ag en-boy oranini korumadan 256x256'ya sikistirilmis goruntu bekliyor;
     // referans cikti da boyle uretildi.
-    let c = sample_frame((f32(x) + 0.5) / f32(p.net_w), (f32(y) + 0.5) / f32(p.net_h));
+    let c = area_sample(x, y);
     arena[p.input_off + 0u * total + idx] = c.r;
     arena[p.input_off + 1u * total + idx] = c.g;
     arena[p.input_off + 2u * total + idx] = c.b;
+}
+
+// ---- 1b) maskeyi kareler arasinda sakinlestir ----------------------------
+//
+// Selfie modeli her kareyi bagimsiz cozuyor; kenarda ve kotu isikta yuzun
+// icinde kalan kararsiz pikseller kareden kareye 0,3-0,7 arasinda gidip
+// geliyor. Sertlestirme esigi o araligin tam ortasinda oldugu icin bu
+// titreme kompozitte siyah lekelerin yanip sonmesi olarak gorunuyordu.
+//
+// Cozum MediaPipe'in kendi boru hattindaki `SegmentationSmoothingCalculator`
+// ile ayni: yeni maske **emin** oldugu yerde (0'a ya da 1'e yakin) oldugu
+// gibi gecer, **kararsiz** oldugu yerde onceki maskeye yaslanir. Emin
+// pikseller aninda guncellendigi icin hareket gecikmiyor; yalnizca
+// kararsizlik yumusuyor. Kararsizlik olcusu ikili entropinin polinom
+// yaklasimi: 0,5'te 1, uclarda 0.
+//
+// Sonuc hem maskenin ustune (kompozit ve kapsam onu okuyor) hem gecmise
+// yaziliyor. Ag gecmise dokunmadigi icin bir sonraki kareye kadar duruyor.
+
+@compute @workgroup_size(64)
+fn mask_stabilize(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= p.mask_w * p.mask_h) { return; }
+    let cur = arena[p.mask_off + idx];
+    let prev = arena[p.history_off + idx];
+    let t = cur - 0.5;
+    let x = t * t;
+    let certainty = x * (5.68842 + x * (-0.748699 + x * (-57.8051 + x * (291.309 + x * -624.717))));
+    let uncertainty = 1.0 - min(1.0, certainty);
+    let out = cur + (prev - cur) * uncertainty * p.stabilize;
+    arena[p.mask_off + idx] = out;
+    arena[p.history_off + idx] = out;
 }
 
 // ---- 2) bulanik arka plan (ceyrek cozunurluk, ayrilabilir Gauss) --------
@@ -238,12 +325,13 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
     }
 
+    // Maske -> alfa. Bandin yeri Rust tarafinda (`edge_band`) seciliyor:
+    // olasilik ureten agda `edge_hi` 0,5'tir, yani agin "kisi" dedigi her
+    // piksel tamamen kisi kalir ve gecis yalnizca 0,5'in altinda, eski
+    // arka plana dogru yasanir. Alfa ureten agda band 0,5'in cevresinde.
     var m = sample_mask(u, v);
-    // Kenar sertligi: 0'da ham maske, buyudukce 0.5 esigi cevresinde
-    // daha dar bir gecis. Sac gibi ince yapilarda ham maske daha iyi.
-    if (p.sharpness > 0.0) {
-        let half_width = mix(0.5, 0.02, clamp(p.sharpness, 0.0, 1.0));
-        m = smoothstep(0.5 - half_width, 0.5 + half_width, m);
+    if (p.edge_hi > p.edge_lo) {
+        m = smoothstep(p.edge_lo, p.edge_hi, m);
     }
 
     var bg = vec4<f32>(0.0, 0.0, 0.0, 1.0);

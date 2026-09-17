@@ -1,0 +1,8 @@
+# Line endings: store everything as LF in the repo and check it out as LF.
+# Without this, files copied in from Windows arrive as CRLF and Git reports
+# every line of every file as changed.
+* text=auto eol=lf
+
+# Windows batch files must keep CRLF or cmd.exe can misparse them.
+*.bat text eol=crlf
+*.cmd text eol=crlf

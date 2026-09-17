@@ -3,7 +3,16 @@
 Telefonu Linux'ta webcam yapar. Iki parca var: telefondaki **APK** ve PC'deki
 **masaustu uygulamasi**. Ikisi de gerekli.
 
-Kisa yol: APK'yi kur, PC'de v4l2loopback'i ayarla, `owncam`'i calistir.
+Kisa yol - PC'de tek komut, telefona APK:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hamer1818/OwnCam/main/linux/kur.sh | bash
+```
+
+Bu komut paketleri kurar, sanal kamera cihazini tanimlar, son surumu indirip
+dogrular ve uygulamayi menuye ekler (bolum 2). Telefona da
+[surumler sayfasindan](https://github.com/hamer1818/OwnCam/releases) APK'yi
+kur (bolum 1). Hepsi bu.
 
 ---
 
@@ -30,16 +39,17 @@ sorun cikmaz.
 `owncam-<surum>.apk` dosyasini indir ve kur:
 
 ```bash
-adb install owncam-0.1.2.apk
+adb install -r owncam-0.2.0.apk
 ```
 
 Kablo yoksa APK'yi telefona kopyalayip dosya yoneticisinden acabilirsin;
 "bilinmeyen kaynak" iznini istedigi zaman ver.
 
-> **Daha once bir OwnCam derlemesi kuruluysa** once onu kaldir
-> (`adb uninstall com.owncam`). Bu surum farkli bir anahtarla imzalandi, bu
-> yuzden ustune yuklenmez. Telefondaki ayarlar (donus, ayna, bit hizi) silinir;
-> uygulama acilinca varsayilanlara doner.
+> 0.1.0 ve sonraki surumler ayni anahtarla imzali; yenisi eskisinin ustune
+> yuklenir, ayarlar korunur. **Kaynaktan derlenmis (debug) bir kopya
+> kuruluysa** once onu kaldir (`adb uninstall com.owncam`): imzasi farkli,
+> ustune yuklenmez. Telefondaki ayarlar (donus, ayna, bit hizi) o zaman
+> silinir; uygulama acilinca varsayilanlara doner.
 
 Uygulamayi ac. Kamera ve bildirim izinlerini ver. Yayin **kendiliginden**
 basliyor; telefon tarafinda baska bir ayar yok, hepsi PC'den yapiliyor.
@@ -49,7 +59,50 @@ Ekrani kapatabilir, uygulamayi arka plana atabilirsin — yayin devam eder.
 
 ---
 
-## 2. PC — sanal kamera cihazi
+## 2. PC — tek komut
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hamer1818/OwnCam/main/linux/kur.sh | bash
+```
+
+Betik sirayla sunlari yapar; sudo yalnizca ilk ikisinde istenir:
+
+1. **Paketler:** `ffmpeg`, `v4l-utils`, `curl`, `v4l2loopback` (dkms) ve
+   cekirdek basliklari. Arch/CachyOS/Manjaro (pacman), Debian/Ubuntu (apt),
+   Fedora (dnf, RPM Fusion gerekir) ve openSUSE (zypper) taninir.
+2. **Sanal kamera:** `/etc/modprobe.d/v4l2loopback.conf` ve
+   `/etc/modules-load.d/v4l2loopback.conf` yazilir, modul yuklenir,
+   `/dev/video11` olusur.
+3. **Indirme:** GitHub'daki son surumun Linux arsivi ve `SHA256SUMS` inip
+   ozet dogrulanir; tutmuyorsa durur.
+4. **Kurulum:** uygulama `~/.local/bin/owncam`, menu girdisi, simgeler ve
+   yardimci betikler (`owncam-status.sh`, `owncam-calibrate.sh`, ...).
+   Sistem dizinlerine dokunmaz.
+
+Yeniden calistirmak guvenli: kurulu olani gunceller. Secenekler:
+
+| Ortam degiskeni | Ne yapar |
+|---|---|
+| `OWNCAM_SISTEM=0` | paket ve sanal kamera adimlarini atlar, sudo istemez |
+| `OWNCAM_SURUM=v0.2.0` | belirli bir surumu kurar |
+| `OWNCAM_ARSIV=/yol/owncam-X-linux-x86_64.tar.gz` | elde arsivle, agsiz |
+
+Ornek: `OWNCAM_SISTEM=0 bash <(curl -fsSL .../kur.sh)`.
+
+Arsivi kendin indirdiysen icinden `./kur.sh` da ayni isi yapar; yalnizca
+uygulama istersen `./kur-masaustu.sh` (sudo yok).
+
+Bittiginde uygulama menusunde **OwnCam** var; goruntu `/dev/video11`'de ve
+Zoom, Meet, Discord, OBS kamera listesinde **OwnCam** olarak gorunur.
+
+---
+
+## 3. Elle kurulum (betigin yaptigi)
+
+Tek komutu kullandiysan bu bolumu atla. Burasi betigin adimlarinin ne oldugu
+ve bir sey ters giderse nereye bakilacagi.
+
+### 3a. Sanal kamera cihazi
 
 Goruntunun gorunecegi cihaz `v4l2loopback` ile olusuyor. Bir kez yapiliyor.
 
@@ -89,14 +142,14 @@ v4l2-ctl --list-devices | grep -A2 OwnCam
 
 ---
 
-## 3. PC — masaustu uygulamasi
+### 3b. Masaustu uygulamasi
 
 Surumden inen arsivi ac ve kurulum betigini calistir:
 
 ```bash
-tar xzf owncam-0.1.2-linux-x86_64.tar.gz
-cd owncam-0.1.2-linux-x86_64
-./kur-masaustu.sh
+tar xzf owncam-0.2.0-linux-x86_64.tar.gz
+cd owncam-0.2.0-linux-x86_64
+./kur-masaustu.sh        # yalnizca uygulama; ./kur.sh paketler dahil hepsi
 ```
 
 **sudo yok** — her sey `~/.local` altina gidiyor:
@@ -155,18 +208,18 @@ bir insana ya da odaya, tavana degil.
 | Duz renk | arkasi secilen renkle dolar |
 | Fotograf | arkasina secilen foto konur (kadraji kaplayacak sekilde) |
 
-**Kenar sertligi** kaydiraci maskenin gecis bandini daraltiyor ve **hangi agi
-kullandigina gore** dogru degeri degisiyor:
+**Kenar sertligi** kaydiraci silueti cevreleyen gecis bandinin genisligini
+ayarliyor ve **hangi agi kullandigina gore** dogru degeri degisiyor; ag
+degisince kaydirac kendiliginden o degere geliyor:
 
-- **Hizli ag (varsayilan): yuksek tut, 0,7 civari.** Bu agin ciktisi bir
-  saydamlik degil, "bu piksel kisi mi" olasiligi. Dusuk degerde agin emin
-  olamadigi her piksel yari saydam kaliyor ve arka plan rengi sacin **icine**
-  siziyor. Olculdu: 0,35'te kisinin alaninin **%17,3'u** yari saydam, 0,70'te
-  %7, 0,90'da %3,3 — ama 0,90'da kenar basamaklanmaya basliyor.
-- **Kaliteli ag: dusuk tut, 0,15 civari.** RVM gercek alfa uretiyor;
-  sertlestirmek gercek sac tellerini yok eder.
+- **Hizli ag: 0,7 civari.** Bu agin ciktisi bir saydamlik degil, "bu piksel
+  kisi mi" olasiligi. Agin "kisi" dedigi piksel her ayarda oldugu gibi kalir,
+  yuz ya da sac arka plan rengine boyanmaz; dusuk deger silueti cevreleyen
+  eski arka plan halkasini genisletir, yuksek deger daha keskin keser.
+- **Kaliteli ag: 0,15 civari.** RVM gercek alfa uretiyor; sertlestirmek gercek
+  sac tellerini yok eder.
 
-Arayuz zaten secili aga gore uyari veriyor, ama bilerek degistirebilirsin.
+Arayuz secili aga gore uyari veriyor, ama bilerek degistirebilirsin.
 
 Efekt ekran kartinda kosuyor: 1280x720'de kare basina 1,9 ms.
 
@@ -182,9 +235,19 @@ Varsayilan ag kucuk ve hizli ama kaba — saci kesiyor ve kenarda halesi oluyor.
 Agirliklari arsivde **yok**: RVM GPL-3.0 lisansli, OwnCam MIT. Kendin
 indiriyorsun:
 
-1. [RobustVideoMatting surumleri](https://github.com/PeterL1n/RobustVideoMatting/releases)
-   sayfasindan `rvm_mobilenetv3_fp32.onnx` (15 MB) indir.
-2. Uygulamada **Arka plan > Ag > ONNX sec...** ile dosyayi goster.
+Uygulamada **Arka plan > Ag > "RVM'yi indir (15 MB)"**. Dosya
+[RobustVideoMatting surumlerinden](https://github.com/PeterL1n/RobustVideoMatting/releases)
+`~/.local/share/owncam/` altina iner, SHA-256 ozeti dogrulanir ve ag secilir;
+kenar sertligi de kendiliginden 0,15'e gelir. Orada durdugu surece her
+acilista kaliteli ag kullanilir. `curl` gerekir.
+
+Elle ayni sey:
+
+```bash
+mkdir -p ~/.local/share/owncam
+curl -L -o ~/.local/share/owncam/rvm_mobilenetv3_fp32.onnx \
+  https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx
+```
 
 Bedeli 1280x720'de kare basina 13,7 ms (33 ms butcenin altinda) ve ~300 MB
 ekran karti bellegi. Olcumde sanal kamera 29,5 fps'te kaldi.
@@ -284,5 +347,12 @@ kalici olarak bozardi.
 Testler:
 
 ```bash
-cd desktop && cargo test        # 55 test
+cd desktop && cargo test        # 66 test
+```
+
+Surum arsivi ve APK'yi `yayin.sh` uretiyor (imza anahtari ortamdan; bkz.
+yukarisi), `--yayinla` ile etiketleyip GitHub'a yukluyor:
+
+```bash
+OWNCAM_KEYSTORE_PAROLA=... ./yayin.sh 0.2.0 --yayinla
 ```

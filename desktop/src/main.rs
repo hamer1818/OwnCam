@@ -10,6 +10,7 @@
 
 mod app;
 mod discovery;
+mod model_indir;
 mod phone;
 mod photo;
 mod receiver;

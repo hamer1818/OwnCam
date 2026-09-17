@@ -45,12 +45,50 @@ pub struct Settings {
     /// RVM'de tersi gecerli: onun ciktisi **gercek alfa**, sertlestirmek
     /// gercek sac tellerini yok eder. Kaliteli ag secilince arayuz dusuk bir
     /// deger onermeye basliyor.
+    ///
+    /// Bandin **yeri** de aga gore degisiyor, bkz. [`edge_band`]: olasilik
+    /// ureten agda band 0,5'in altina yerlesir, yani agin "kisi" dedigi
+    /// hicbir piksel kararmaz; kaydirac yalnizca silueti cevreleyen eski
+    /// arka plan halkasinin genisligini belirler.
     pub sharpness: f32,
     pub background: Background,
 }
 
 /// Hizli ag icin olculen en iyi denge (bkz. [`Settings::sharpness`]).
 pub const VARSAYILAN_KESKINLIK: f32 = 0.70;
+
+/// Kararsiz piksellerde onceki maskenin payi (bkz. `effects.wgsl`
+/// `mask_stabilize`). MediaPipe'in selfie grafigindeki
+/// `combine_with_previous_ratio` ile ayni deger.
+pub const ZAMANSAL_KARARLILIK: f32 = 0.7;
+
+/// Maskeyi alfaya ceviren `smoothstep` bandinin `(alt, ust)` siniri.
+///
+/// Iki agin ciktisi ayni sey degil ve band da ayni yere konmuyor:
+///
+/// - **Olasilik** (selfie modeli): `ust` hep 0,5. Agin yariden fazla "kisi"
+///   dedigi piksel tamamen kisi kalir; gecis 0,5'ten asagi, eski arka plana
+///   dogru yasanir. Onceki surum bandi 0,5'in **cevresine** koyuyordu ve
+///   agin 0,5-0,66 arasinda kaldigi her piksel - kotu isikta yuzun kendisi -
+///   kismen arka plan rengine boyaniyordu ("siyah yuzume kapliyor").
+///   Keskinlik bandi daraltir: 0'da `(0, 0,5)`, 1'de neredeyse ikili kesim.
+/// - **Alfa** (RVM): band 0,5'in cevresinde ve simetrik; keskinlik 0'da hic
+///   dokunulmaz, alfa oldugu gibi harmanlanir.
+///
+/// `ust <= alt` "band yok, maske oldugu gibi" demek.
+pub fn edge_band(sharpness: f32, mask_is_alpha: bool) -> (f32, f32) {
+    let s = sharpness.clamp(0.0, 1.0);
+    if mask_is_alpha {
+        if s <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let half = 0.5 + (0.02 - 0.5) * s;
+        (0.5 - half, 0.5 + half)
+    } else {
+        let width = 0.5 + (0.04 - 0.5) * s;
+        (0.5 - width, 0.5)
+    }
+}
 
 /// RVM'nin alfasi zaten dogru; yalnizca hafif bir kenar yumusatmasi.
 pub const KALITELI_KESKINLIK: f32 = 0.15;
@@ -89,9 +127,20 @@ struct Params {
     yuv_word_off: u32,
     /// Arenada agin on plan tahmini; 0 ise yok.
     fgr_off: u32,
+    edge_lo: f32,
+    edge_hi: f32,
+    stabilize: f32,
+    history_off: u32,
+    input_filter: u32,
+    _pad: [u32; 3],
 }
 
-const PIPELINE_NAMES: [&str; 9] = [
+/// Agin girdisini kucultme yontemi (`Params::input_filter`).
+#[cfg(test)]
+const FILTER_BILINEAR: u32 = 0;
+const FILTER_AREA: u32 = 1;
+
+const PIPELINE_NAMES: [&str; 10] = [
     "to_network_input",
     "shrink",
     "blur_h",
@@ -101,6 +150,7 @@ const PIPELINE_NAMES: [&str; 9] = [
     "mask_coverage",
     "to_yuv_luma",
     "to_yuv_chroma",
+    "mask_stabilize",
 ];
 const TO_INPUT: usize = 0;
 const SHRINK: usize = 1;
@@ -111,6 +161,7 @@ const PREVIEW: usize = 5;
 const COVERAGE: usize = 6;
 const YUV_LUMA: usize = 7;
 const YUV_CHROMA: usize = 8;
+const STABILIZE: usize = 9;
 
 /// Sanal kameraya giden karenin bicimi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +236,36 @@ pub struct Processor {
     background: wgpu::Buffer,
     bg_size: (u32, u32),
     sized: Option<Sized>,
+    /// Arenadaki maske gecmisi bir onceki kareden mi geliyor? Ilk karede ve
+    /// [`Processor::reset`] sonrasinda hayir: gecmis o karede sifirdan kurulur.
+    history_valid: bool,
+    /// Olcum kancalari: uretim yolunda hep varsayilan (kimse dokunmuyor);
+    /// testler A/B icin degistiriyor.
+    deney: Deney,
+}
+
+/// Testlerin A/B icin oynadigi dugmeler. Varsayilan = uretim davranisi.
+#[derive(Debug, Clone, Copy)]
+struct Deney {
+    input_filter: u32,
+    /// `None` uretim davranisi; `Some(x)` zamansal karariligi x'e zorlar.
+    stabilize: Option<f32>,
+    /// `None` uretim davranisi; `Some((alt, ust))` bandi zorlar.
+    edge: Option<(f32, f32)>,
+    /// Agi hic kosturma: arenadaki maske ne ise onu harmanla. Kompoziti
+    /// bilinen bir maskeyle sinamak icin.
+    skip_net: bool,
+}
+
+impl Default for Deney {
+    fn default() -> Self {
+        Self {
+            input_filter: FILTER_AREA,
+            stabilize: None,
+            edge: None,
+            skip_net: false,
+        }
+    }
 }
 
 pub struct Processed {
@@ -275,11 +356,20 @@ impl Processor {
             background,
             bg_size: (0, 0),
             sized: None,
+            history_valid: false,
+            deney: Deney::default(),
         })
     }
 
     pub fn adapter_name(&self) -> &str {
         &self.seg.adapter_name
+    }
+
+    /// Maske gecmisini unut: bir sonraki kare, oncekiyle harmanlanmadan
+    /// gecmisi sifirdan kurar. Yeni baglantida cagriliyor - eski akisin son
+    /// maskesi yeni karelere ait degil.
+    pub fn reset(&mut self) {
+        self.history_valid = false;
     }
 
     /// Arka plan fotografi. `rgba` uzunlugu w*h*4 olmali.
@@ -465,6 +555,23 @@ impl Processor {
             _ => 0,
         };
 
+        let mask_is_alpha = self.seg.mask_is_alpha();
+        let edge = self
+            .deney
+            .edge
+            .unwrap_or_else(|| edge_band(settings.sharpness, mask_is_alpha));
+        // Zamansal kararlilik yalnizca olasilik ureten ag icin: RVM'nin alfasi
+        // kendi gizli durumuyla zaten kareler arasinda tutarli. Ilk karede
+        // gecmis yok; 0 ile kosan cekirdek gecmisi bu kareden kurar.
+        let run_net = !self.deney.skip_net;
+        let run_stabilize = run_net && (!mask_is_alpha || self.deney.stabilize.is_some());
+        let stabilize = if self.history_valid && run_stabilize {
+            self.deney.stabilize.unwrap_or(ZAMANSAL_KARARLILIK)
+        } else {
+            0.0
+        };
+        let input_filter = self.deney.input_filter;
+
         let params = Params {
             width: w,
             height: h,
@@ -492,6 +599,12 @@ impl Processor {
                 Some(off) if mask.w as u32 == w && mask.h as u32 == h => off,
                 _ => 0,
             },
+            edge_lo: edge.0,
+            edge_hi: edge.1,
+            stabilize,
+            history_off: self.seg.history_offset(),
+            input_filter,
+            _pad: [0; 3],
         };
         self.seg
             .queue
@@ -520,12 +633,17 @@ impl Processor {
             };
 
             if background != Background::Off {
-                run(
-                    &mut pass,
-                    TO_INPUT,
-                    (self.seg.input_size().w * self.seg.input_size().h) as u32,
-                );
-                self.seg.encode(&mut pass);
+                if run_net {
+                    run(
+                        &mut pass,
+                        TO_INPUT,
+                        (self.seg.input_size().w * self.seg.input_size().h) as u32,
+                    );
+                    self.seg.encode(&mut pass);
+                }
+                if run_stabilize {
+                    run(&mut pass, STABILIZE, (mask.w * mask.h) as u32);
+                }
                 // Maske kapsami: modelin kisiyi bulup bulamadigini arayuze
                 // bildirmek icin. Tek is grubu.
                 run(&mut pass, COVERAGE, 1);
@@ -562,6 +680,9 @@ impl Processor {
             );
         }
         self.seg.queue.submit(Some(encoder.finish()));
+        if run_stabilize {
+            self.history_valid = true;
+        }
 
         let full = read_back(&self.seg.device, &s.read_full)?;
         let preview = read_back(&self.seg.device, &s.read_preview)?;
@@ -579,6 +700,57 @@ impl Processor {
             format: s.format,
             coverage,
         })
+    }
+}
+
+#[cfg(test)]
+impl Processor {
+    fn deney_mut(&mut self) -> &mut Deney {
+        &mut self.deney
+    }
+
+    /// Arenadan bir bolgeyi oku (maske, ag girdisi). Yalnizca testler icin;
+    /// uretim yolunda arena islemciye hic inmiyor.
+    pub(crate) fn read_arena(&self, off: u32, len: usize) -> Vec<f32> {
+        let device = &self.seg.device;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("arena-okuma"),
+            size: (len * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.seg.arena, off as u64 * 4, &staging, 0, (len * 4) as u64);
+        self.seg.queue.submit(Some(enc.finish()));
+        let bytes = read_back(device, &staging).expect("arena okunmali");
+        bytemuck::cast_slice(&bytes).to_vec()
+    }
+
+    pub(crate) fn read_mask(&self) -> Vec<f32> {
+        let m = self.seg.mask_shape();
+        self.read_arena(self.seg.mask_offset(), m.w * m.h)
+    }
+
+    /// Maskeyi elle yaz; `deney.skip_net` ile birlikte kompoziti bilinen bir
+    /// maskeyle sinamak icin.
+    pub(crate) fn write_mask(&self, mask: &[f32]) {
+        let m = self.seg.mask_shape();
+        assert_eq!(mask.len(), m.w * m.h);
+        self.seg.queue.write_buffer(
+            &self.seg.arena,
+            self.seg.mask_offset() as u64 * 4,
+            bytemuck::cast_slice(mask),
+        );
+    }
+
+    pub(crate) fn mask_size(&self) -> (usize, usize) {
+        let m = self.seg.mask_shape();
+        (m.w, m.h)
+    }
+
+    pub(crate) fn net_input(&self) -> Vec<f32> {
+        let n = self.seg.input_size();
+        self.read_arena(self.seg.input_offset(), n.len())
     }
 }
 
@@ -891,6 +1063,432 @@ mod tests {
             std::fs::write(format!("/tmp/owncam_{ad}.rgba"), &out.frame).unwrap();
             std::fs::write(format!("/tmp/owncam_{ad}_onizleme.rgba"), &out.preview).unwrap();
             eprintln!("  onizleme {:?}", out.preview_size);
+        }
+    }
+
+    /// Gecis bandi aga gore: olasilikta ust sinir hep 0,5 (agin "kisi"
+    /// dedigi piksel hic kararmaz), alfada 0,5 cevresinde simetrik.
+    #[test]
+    fn kenar_bandi_aga_gore() {
+        let mut onceki_alt = -1.0f32;
+        for s in [0.0, 0.35, VARSAYILAN_KESKINLIK, 1.0] {
+            let (alt, ust) = edge_band(s, false);
+            assert_eq!(ust, 0.5, "keskinlik {s}");
+            assert!(alt < ust && alt > onceki_alt, "keskinlik {s}: alt {alt}");
+            onceki_alt = alt;
+        }
+        assert_eq!(edge_band(0.0, true), (0.0, 0.0), "alfa 0'da dokunulmaz");
+        let (alt, ust) = edge_band(KALITELI_KESKINLIK, true);
+        assert!((alt + ust - 1.0).abs() < 1e-6, "alfa bandi simetrik degil");
+        assert!(alt < 0.5 && ust > 0.5);
+        // Kaydirac uc degerlerin disina cikamaz.
+        assert_eq!(edge_band(7.0, false), edge_band(1.0, false));
+        assert_eq!(edge_band(-1.0, true), edge_band(0.0, true));
+    }
+
+    /// Kompozit, olasilik maskesinde 0,5 ve ustunu **tamamen** kisi
+    /// birakmali. Bu, "siyah yuzume kapliyor" sikayetinin dogrudan testi:
+    /// agin yariden fazla emin oldugu piksel arka plan rengiyle harmanlanmaz.
+    ///
+    /// Ag kosturulmuyor; arenaya elle soldan saga 0..1 giden bir maske
+    /// yaziliyor, kare bembeyaz, arka plan siyah. Cikti sutununun parlakligi
+    /// dogrudan gecis egrisi.
+    #[test]
+    fn olasilik_maskesinde_yari_ustu_tamamen_kisi() {
+        let Ok(mut p) = Processor::new(&Model::Hizli, (256, 256)) else {
+            eprintln!("ekran karti yok");
+            return;
+        };
+        let (mw, mh) = p.mask_size();
+        assert_eq!((mw, mh), (256, 256), "hizli agin maskesi 256x256 olmali");
+        p.deney_mut().skip_net = true;
+        let maske: Vec<f32> = (0..mw * mh).map(|i| (i % mw) as f32 / 255.0).collect();
+        p.write_mask(&maske);
+
+        let beyaz = vec![255u8; 256 * 256 * 4];
+        let out = p
+            .process(
+                256,
+                256,
+                &beyaz,
+                Settings {
+                    background: Background::Color([0.0, 0.0, 0.0]),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+        let geri = yuv420_to_rgb(&out.frame, 256, 256);
+        let satir = &geri[128 * 256..129 * 256];
+        let (alt, ust) = edge_band(VARSAYILAN_KESKINLIK, false);
+        let mut onceki = 0u8;
+        for (x, px) in satir.iter().enumerate() {
+            let m = x as f32 / 255.0;
+            let y = px[0];
+            if m >= ust {
+                assert!(y >= 250, "m={m:.3}: kisi pikseli karardi ({y})");
+            }
+            if m <= alt {
+                assert!(y <= 5, "m={m:.3}: arka plan pikseli acik kaldi ({y})");
+            }
+            assert!(
+                y as i32 + 2 >= onceki as i32,
+                "x={x}: gecis tekduze degil ({onceki} -> {y})"
+            );
+            onceki = y;
+        }
+        // Gecis bandi gercekten var - ikili kesim degil.
+        let ara = satir.iter().filter(|px| px[0] > 20 && px[0] < 235).count();
+        assert!(ara >= 10, "gecis bandi cok dar: {ara} sutun");
+    }
+
+    /// Alan ortalamasi ince deseni ortalamali; iki dogrusal ornekleme ise
+    /// 5 kat kucultmede tek piksele bakip 0 ya da 1 verir (ortusme).
+    #[test]
+    fn alan_ortalamasi_ince_deseni_ortalar() {
+        let Ok(mut p) = Processor::new(&Model::Hizli, (1280, 720)) else {
+            eprintln!("ekran karti yok");
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let mut frame = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x % 2 == 0 { 0 } else { 255 };
+                let i = ((y * w + x) * 4) as usize;
+                frame[i..i + 3].fill(v);
+            }
+        }
+        let ayar = Settings {
+            background: Background::Color([0.0, 0.0, 0.0]),
+            ..Settings::default()
+        };
+        let sapma = |girdi: &[f32]| {
+            girdi
+                .iter()
+                .map(|v| (v - 0.5).abs())
+                .fold(0.0f32, f32::max)
+        };
+        p.process(w, h, &frame, ayar).unwrap();
+        let alan = sapma(&p.net_input());
+        p.deney_mut().input_filter = FILTER_BILINEAR;
+        p.process(w, h, &frame, ayar).unwrap();
+        let ikidogrusal = sapma(&p.net_input());
+        eprintln!("0,5'ten en buyuk sapma: alan {alan:.3}, iki dogrusal {ikidogrusal:.3}");
+        // 5 sutunluk pencerede 2 ya da 3 acik sutun: 0,4 ya da 0,6.
+        assert!(alan <= 0.15, "alan ortalamasi deseni ortalamadi: {alan}");
+        assert!(ikidogrusal >= 0.45, "iki dogrusal ornekleme ortusmuyor mu? {ikidogrusal}");
+    }
+
+    /// Demirbas portre, RGBA olarak.
+    fn portre_rgba() -> Vec<u8> {
+        const GIRDI: &[u8] = include_bytes!("../../tests/fixtures/girdi_u8.bin");
+        let mut portre = vec![255u8; 256 * 256 * 4];
+        for i in 0..256 * 256 {
+            portre[i * 4..i * 4 + 3].copy_from_slice(&GIRDI[i * 3..i * 3 + 3]);
+        }
+        portre
+    }
+
+    fn xorshift(state: &mut u32) -> f32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *state = x;
+        (x as f32) / (u32::MAX as f32)
+    }
+
+    /// Kareye piksel basina bagimsiz gurultu ekle (+-`seviye`/255).
+    fn gurultulu(frame: &[u8], seviye: f32, tohum: &mut u32) -> Vec<u8> {
+        frame
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if i % 4 == 3 {
+                    return v;
+                }
+                let n = (xorshift(tohum) - 0.5) * 2.0 * seviye;
+                (v as f32 + n).clamp(0.0, 255.0).round() as u8
+            })
+            .collect()
+    }
+
+    /// Ardisik iki maske arasinda 0,5 esigini atlayan piksel orani ve
+    /// ortalama mutlak fark.
+    fn titreme(a: &[f32], b: &[f32]) -> (f64, f64) {
+        let mut flip = 0usize;
+        let mut delta = 0.0f64;
+        for (x, y) in a.iter().zip(b) {
+            if (*x > 0.5) != (*y > 0.5) {
+                flip += 1;
+            }
+            delta += (x - y).abs() as f64;
+        }
+        (flip as f64 / a.len() as f64, delta / a.len() as f64)
+    }
+
+    /// Zamansal kararlilik ayni sahnenin gurultulu karelerinde titremeyi
+    /// dusurmeli; ilk kare ise oncekiyle harmanlanmadan, oldugu gibi gecmeli.
+    #[test]
+    fn zamansal_kararlilik_titremeyi_azaltiyor() {
+        let Ok(mut p) = Processor::new(&Model::Hizli, (256, 256)) else {
+            eprintln!("ekran karti yok");
+            return;
+        };
+        let ayar = Settings {
+            background: Background::Color([0.0, 0.0, 0.0]),
+            ..Settings::default()
+        };
+        let portre = portre_rgba();
+        let dizi = |p: &mut Processor| -> Vec<Vec<f32>> {
+            let mut tohum = 0x2545_F491u32;
+            p.reset();
+            (0..8)
+                .map(|_| {
+                    let kare = gurultulu(&portre, 3.0, &mut tohum);
+                    p.process(256, 256, &kare, ayar).unwrap();
+                    p.read_mask()
+                })
+                .collect()
+        };
+        p.deney_mut().stabilize = Some(0.0);
+        let ham = dizi(&mut p);
+        p.deney_mut().stabilize = None;
+        let kararli = dizi(&mut p);
+
+        let ozet = |m: &[Vec<f32>]| {
+            let (mut f, mut d) = (0.0, 0.0);
+            for w in m.windows(2) {
+                let (fi, di) = titreme(&w[0], &w[1]);
+                f += fi;
+                d += di;
+            }
+            (f / (m.len() - 1) as f64, d / (m.len() - 1) as f64)
+        };
+        let (ham_flip, ham_delta) = ozet(&ham);
+        let (kararli_flip, kararli_delta) = ozet(&kararli);
+        eprintln!(
+            "titreme: ham esik atlama {ham_flip:.5} fark {ham_delta:.5}; \
+             kararli esik atlama {kararli_flip:.5} fark {kararli_delta:.5}"
+        );
+        assert!(kararli_delta < ham_delta, "kararlilik farki dusurmedi");
+        assert!(kararli_flip <= ham_flip, "kararlilik esik atlamayi artirdi");
+        // Ilk karede gecmis yok: sonuc ham maskeyle birebir ayni olmali.
+        assert_eq!(ham[0], kararli[0], "ilk kare oncekiyle harmanlanmamali");
+        // Sonraki karelerde gercekten harmanlaniyor.
+        assert_ne!(ham[1], kararli[1]);
+    }
+
+    /// `reset()` gecmisi unutmali: sonraki kare tek basina islenmis gibi.
+    #[test]
+    fn sifirlama_gecmisi_unutuyor() {
+        let Ok(mut p) = Processor::new(&Model::Hizli, (256, 256)) else {
+            eprintln!("ekran karti yok");
+            return;
+        };
+        let ayar = Settings {
+            background: Background::Color([0.0, 0.0, 0.0]),
+            ..Settings::default()
+        };
+        let portre = portre_rgba();
+        // Belirgin bir "onceki": ters cevrilmis portre.
+        let ters: Vec<u8> = portre
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % 4 == 3 { v } else { 255 - v })
+            .collect();
+        p.process(256, 256, &ters, ayar).unwrap();
+        p.process(256, 256, &portre, ayar).unwrap();
+        let harmanli = p.read_mask();
+        p.reset();
+        p.process(256, 256, &portre, ayar).unwrap();
+        let tek = p.read_mask();
+        assert_ne!(harmanli, tek, "gecmis hic etki etmemis");
+        p.deney_mut().stabilize = Some(0.0);
+        p.reset();
+        p.process(256, 256, &portre, ayar).unwrap();
+        assert_eq!(tek, p.read_mask(), "sifirlama sonrasi kare ham olmali");
+    }
+
+    /// Kareyi kesirli miktarda kaydir (iki dogrusal). Olcum dizisi icin:
+    /// gercek videoda kisi hic kipirdamasa da kare kare kaymalar olur.
+    fn kaydir(frame: &[u8], w: usize, h: usize, dx: f32, dy: f32) -> Vec<u8> {
+        let px = |x: i32, y: i32| -> [f32; 3] {
+            let x = x.clamp(0, w as i32 - 1) as usize;
+            let y = y.clamp(0, h as i32 - 1) as usize;
+            let i = (y * w + x) * 4;
+            [frame[i] as f32, frame[i + 1] as f32, frame[i + 2] as f32]
+        };
+        let mut out = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let sx = x as f32 - dx;
+                let sy = y as f32 - dy;
+                let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+                let (tx, ty) = (sx - sx.floor(), sy - sy.floor());
+                let (a, b, c, d) = (px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1));
+                let i = (y * w + x) * 4;
+                for k in 0..3 {
+                    let v = (a[k] * (1.0 - tx) + b[k] * tx) * (1.0 - ty)
+                        + (c[k] * (1.0 - tx) + d[k] * tx) * ty;
+                    out[i + k] = v.round() as u8;
+                }
+            }
+        }
+        out
+    }
+
+    /// **Olcum kancasi**: gercek karelerde kenar bandi, kucultme filtresi ve
+    /// zamansal kararliligin etkisi. Sayilar `desktop/README.md`'de.
+    ///
+    /// ```text
+    /// OWNCAM_KARELER=/yol/a.rgba:720x1280,/yol/b.rgba:1280x720 \
+    ///   OWNCAM_OLCUM_DIZIN=/tmp/olcum \
+    ///   cargo test --release kararlilik_olcumu -- --ignored --nocapture
+    /// ```
+    /// Dizine her kare icin eski ve yeni bandla siyah arka planli kompozit
+    /// (YUV420) yaziliyor; `ffmpeg -f rawvideo -pix_fmt yuv420p -s WxH` ile
+    /// PNG'ye cevrilip bakiliyor.
+    #[test]
+    #[ignore = "olcum; gercek kare dosyalari gerektirir"]
+    fn kararlilik_olcumu() {
+        let Ok(liste) = std::env::var("OWNCAM_KARELER") else {
+            eprintln!("OWNCAM_KARELER verilmedi");
+            return;
+        };
+        let dizin = std::env::var("OWNCAM_OLCUM_DIZIN").ok();
+        let siyah = Settings {
+            background: Background::Color([0.0, 0.0, 0.0]),
+            ..Settings::default()
+        };
+        let eski_band = (0.5 - 0.164, 0.5 + 0.164); // simetrik, keskinlik 0,70
+        for (n, girdi) in liste.split(',').enumerate() {
+            let (yol, olcu) = girdi.rsplit_once(':').expect("yol:WxH");
+            let (w, h) = olcu.split_once('x').expect("WxH");
+            let (w, h): (usize, usize) = (w.parse().unwrap(), h.parse().unwrap());
+            let frame = std::fs::read(yol).expect("kare okunmali");
+            assert_eq!(frame.len(), w * h * 4, "{yol}: boyut tutmuyor");
+            let mut p = Processor::new(&Model::Hizli, (w as u32, h as u32)).expect("ekran karti");
+            eprintln!("== {yol} ({w}x{h})");
+
+            // 1) Kenar bandi: agin 0,5 siluetine gore, eski ve yeni bandin
+            // kisiyi ne kadar karartip arka plani ne kadar sizdirdigi.
+            p.reset();
+            let cikti_yeni = p.process(w as u32, h as u32, &frame, siyah).unwrap();
+            let maske = p.read_mask();
+            let siluet = maske.iter().filter(|m| **m >= 0.5).count().max(1);
+            let smooth = |lo: f32, hi: f32, x: f32| {
+                let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            for (ad, (lo, hi)) in [("eski", eski_band), ("yeni", edge_band(VARSAYILAN_KESKINLIK, false))] {
+                let karanlik = maske
+                    .iter()
+                    .filter(|m| **m >= 0.5 && smooth(lo, hi, **m) < 0.95)
+                    .count();
+                let halka = maske
+                    .iter()
+                    .filter(|m| **m < 0.5 && smooth(lo, hi, **m) > 0.05)
+                    .count();
+                eprintln!(
+                    "  band {ad} [{lo:.3},{hi:.3}]: kisi icinde kararan %{:.2}, disinda sizan halka %{:.2} (siluet alanina gore)",
+                    100.0 * karanlik as f64 / siluet as f64,
+                    100.0 * halka as f64 / siluet as f64
+                );
+            }
+            eprintln!("  kapsam {:.3}", cikti_yeni.coverage.unwrap());
+            if let Some(d) = &dizin {
+                std::fs::write(format!("{d}/kare{n}_yeni.yuv"), &cikti_yeni.frame).unwrap();
+                p.deney_mut().edge = Some(eski_band);
+                p.reset();
+                let eski = p.process(w as u32, h as u32, &frame, siyah).unwrap();
+                std::fs::write(format!("{d}/kare{n}_eski.yuv"), &eski.frame).unwrap();
+                p.deney_mut().edge = None;
+                let bytes: Vec<u8> = maske.iter().map(|m| (m * 255.0) as u8).collect();
+                std::fs::write(format!("{d}/kare{n}_maske.gray"), bytes).unwrap();
+            }
+
+            // 2) Zamansal: kucuk kaymalar + gurultu, dort yapilandirma.
+            let kareler: Vec<Vec<u8>> = {
+                let mut tohum = 0x9E37_79B9u32;
+                (0..16)
+                    .map(|_| {
+                        let dx = (xorshift(&mut tohum) - 0.5) * 3.0;
+                        let dy = (xorshift(&mut tohum) - 0.5) * 3.0;
+                        gurultulu(&kaydir(&frame, w, h, dx, dy), 2.0, &mut tohum)
+                    })
+                    .collect()
+            };
+            let siluet_maske: Vec<bool> = maske.iter().map(|m| *m >= 0.5).collect();
+            for (filtre, filtre_ad) in [(FILTER_BILINEAR, "iki dogrusal"), (FILTER_AREA, "alan")] {
+                for kararlilik in [0.0f32, ZAMANSAL_KARARLILIK] {
+                    p.deney_mut().input_filter = filtre;
+                    p.deney_mut().stabilize = Some(kararlilik);
+                    p.reset();
+                    let mut onceki: Option<Vec<f32>> = None;
+                    let (mut flip, mut delta, mut ic_flip, mut say) = (0.0, 0.0, 0.0, 0);
+                    for kare in &kareler {
+                        p.process(w as u32, h as u32, kare, siyah).unwrap();
+                        let m = p.read_mask();
+                        if let Some(o) = &onceki {
+                            let (f, d) = titreme(o, &m);
+                            flip += f;
+                            delta += d;
+                            // Siluetin icinde esik atlayan = yuzde yanip sonen leke.
+                            let ic = m
+                                .iter()
+                                .zip(o)
+                                .zip(&siluet_maske)
+                                .filter(|((a, b), s)| **s && ((**a > 0.5) != (**b > 0.5)))
+                                .count();
+                            ic_flip += ic as f64 / siluet as f64;
+                            say += 1;
+                        }
+                        onceki = Some(m);
+                    }
+                    eprintln!(
+                        "  {filtre_ad:12} kararlilik {kararlilik:.1}: esik atlayan %{:.3}, fark {:.5}, siluet icinde atlayan %{:.3}",
+                        100.0 * flip / say as f64,
+                        delta / say as f64,
+                        100.0 * ic_flip / say as f64
+                    );
+                }
+            }
+
+            // 3) Kotu isik: kare 0,3'e karartilip gurultu bindiriliyor; iyi
+            // isiktaki siluetin icinde arka plana dusen piksel = yuzdeki delik.
+            for (filtre, filtre_ad) in [(FILTER_BILINEAR, "iki dogrusal"), (FILTER_AREA, "alan")] {
+                for kararlilik in [0.0f32, ZAMANSAL_KARARLILIK] {
+                    p.deney_mut().input_filter = filtre;
+                    p.deney_mut().stabilize = Some(kararlilik);
+                    p.reset();
+                    let mut tohum = 0x1234_5678u32;
+                    let (mut delik, mut say) = (0.0, 0);
+                    for kare in kareler.iter().take(8) {
+                        let karanlik: Vec<u8> = kare
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &v)| if i % 4 == 3 { v } else { (v as f32 * 0.3) as u8 })
+                            .collect();
+                        let karanlik = gurultulu(&karanlik, 4.0, &mut tohum);
+                        p.process(w as u32, h as u32, &karanlik, siyah).unwrap();
+                        let m = p.read_mask();
+                        let d = m
+                            .iter()
+                            .zip(&siluet_maske)
+                            .filter(|(a, s)| **s && **a < 0.5)
+                            .count();
+                        delik += d as f64 / siluet as f64;
+                        say += 1;
+                    }
+                    eprintln!(
+                        "  kotu isik {filtre_ad:12} kararlilik {kararlilik:.1}: siluet icinde delik %{:.2}",
+                        100.0 * delik / say as f64
+                    );
+                }
+            }
+            p.deney_mut().input_filter = FILTER_AREA;
+            p.deney_mut().stabilize = None;
         }
     }
 
