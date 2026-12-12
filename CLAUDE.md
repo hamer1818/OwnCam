@@ -32,7 +32,7 @@ been deleted; if you find references to `owncam-desktop.py`, they are stale.
 ```bash
 cd desktop
 cargo build --release          # target/release/owncam, 10.4 MB
-cargo test                     # 71 tests
+cargo test                     # 73 tests
 cargo test seg::plan           # one module
 cargo test olcek_buyutme       # one test by name substring
 ```
@@ -555,6 +555,20 @@ plugged in. **Bitrate does not change it**: 8 / 4 / 2.5 Mbit gave −146 / −13
 WiFi, so do not lower quality to save heat. What does help: idle mode (camera
 off when no PC for `IDLE_AFTER_MS` and the phone UI is not visible; wake-up to
 first frame 1.8 s), and not fast-charging during a call.
+
+**Browsers only see OwnCam if it started first — fixed by `duyuru.rs`.** With
+`exclusive_caps=1` the device turns into a capture device when a producer
+starts, but nothing announces it: Firefox/Zen rescan cameras only on inotify
+events in **`/dev/v4l/by-path/`** (`device_info_v4l2.cc`), Chrome on udev
+video4linux add/remove, and udev puts no by-path link for virtual devices.
+After the first frame the app adds and removes a temporary loopback device
+named `OwnCam-duyuru` via `/dev/v4l2loopback`; the udev rule `kur.sh` writes
+(`/etc/udev/rules.d/70-owncam-v4l2loopback.rules`) opens the control device to
+the `video` group and gives that name a by-path link. Measured with a headless
+Zen on a throwaway profile polling `enumerateDevices`: producer alone, list
+stays at 1 camera for 20 s; with the announcement, 1 → 2 within a second.
+Without the rule the only symptom is a one-time warning in the log.
+`gercek_duyuru` is the `#[ignore]`d test that exercises the real driver.
 
 **The pipeline can wedge — but no longer reproduces.** Frame production once stopped at ~10
 frames while the app process stayed alive. Suspected cause: the preview EGL surface is

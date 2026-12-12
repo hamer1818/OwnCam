@@ -253,6 +253,11 @@ fn run(
             if !got_frame {
                 got_frame = true;
                 set_state(&state, if with_effects { "yayinda (efektli)" } else { "yayinda" });
+                // Sanal kamera artik "kamera"; tarayicilar bunu kendiliginden
+                // fark etmiyor (bkz. `duyuru`).
+                if sink.is_some() {
+                    crate::duyuru::tarayicilara_duyur();
+                }
             }
 
             match processor.as_mut() {

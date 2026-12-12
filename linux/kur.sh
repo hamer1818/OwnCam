@@ -25,6 +25,12 @@ set -euo pipefail
 DEPO="hamer1818/OwnCam"
 MODPROBE_CONF=/etc/modprobe.d/v4l2loopback.conf
 MODLOAD_CONF=/etc/modules-load.d/v4l2loopback.conf
+UDEV_KURAL=/etc/udev/rules.d/70-owncam-v4l2loopback.rules
+# 1. satir: kontrol cihazi `video` grubuna acik (gecici cihazi ekleyip silmek icin).
+# 2. satir: gecici cihaza /dev/v4l/by-path altinda baglanti - Firefox/Zen kamera
+#    listesini yalnizca o klasor degisince yeniliyor (bkz. desktop/src/duyuru.rs).
+UDEV_SATIR='SUBSYSTEM=="misc", KERNEL=="v4l2loopback", GROUP="video", MODE="0660"
+SUBSYSTEM=="video4linux", ATTR{name}=="OwnCam-duyuru", SYMLINK+="v4l/by-path/owncam-duyuru"'
 MODPROBE_SATIR='options v4l2loopback devices=2 video_nr=10,11 card_label="OBS Virtual Camera,OwnCam" exclusive_caps=1,1'
 
 mesaj() { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
@@ -100,6 +106,19 @@ cihazi_ayarla() {
         printf '%s\n' "$MODPROBE_SATIR" | $SUDO tee "$MODPROBE_CONF" >/dev/null
     fi
     printf 'v4l2loopback\n' | $SUDO tee "$MODLOAD_CONF" >/dev/null
+
+    # Tarayicilar OwnCam'i yeniden baslatmadan gorsun: uygulama yayina
+    # baslayinca v4l2loopback'in kontrol cihaziyla gecici bir cihaz ekleyip
+    # siliyor, tarayicilar kamera listesini ancak boyle yeniliyor. Kontrol
+    # cihazi varsayilan olarak yalnizca root'un; `video` grubuna aciyoruz.
+    if ! grep -qs 'OwnCam-duyuru' "$UDEV_KURAL"; then
+        mesaj "udev kurali yaziliyor: $UDEV_KURAL"
+        printf '%s\n' "$UDEV_SATIR" | $SUDO tee "$UDEV_KURAL" >/dev/null
+        $SUDO udevadm control --reload 2>/dev/null || true
+    fi
+    if [ -e /dev/v4l2loopback ]; then
+        $SUDO chgrp video /dev/v4l2loopback && $SUDO chmod 0660 /dev/v4l2loopback
+    fi
 
     if [ -e /dev/video11 ]; then
         mesaj "Sanal kamera hazir: /dev/video11"
