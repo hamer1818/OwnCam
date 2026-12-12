@@ -299,6 +299,7 @@ impl OwnCamApp {
             frame.clone(),
             receiver_state.clone(),
             effects.clone(),
+            discovery.hosts_fn(),
             move || ctx.request_repaint(),
         );
         supervisor.set_effects(effect.enabled(), effect.model());
@@ -417,6 +418,14 @@ impl eframe::App for OwnCamApp {
 
         // Gozetmen kendi is parcaciginda yokluyor; burada yalnizca yeni bir
         // durum gelmisse arayuze yansitiyoruz.
+        // Gozetmen telefonu yeni adresine izlemis olabilir; komutlar da oraya gitsin.
+        if let Some(host) = self.supervisor.host() {
+            if self.phone.as_ref().map(|p| p.host.as_str()) != Some(host.as_str()) {
+                self.phone = Some(Phone::new(host.clone()));
+                self.host_input = host;
+            }
+        }
+
         let (status, generation) = self.supervisor.status();
         if generation != self.last_generation {
             self.last_generation = generation;
@@ -840,6 +849,23 @@ impl OwnCamApp {
                 "bagli PC   {}",
                 status.client.as_deref().unwrap_or("-")
             ));
+            if status.battery_temp > 0 {
+                let derece = status.battery_temp as f32 / 10.0;
+                let satir = format!(
+                    "pil        {derece:.1} °C{}",
+                    if status.charging { ", sarjda" } else { "" }
+                );
+                // Huawei'nin guc yoneticisi 37 °C'den itibaren uygulamalara
+                // karsi adim adim onlem aliyor (logcat: thermal app_action).
+                if derece >= 40.0 {
+                    ui.colored_label(egui::Color32::from_rgb(200, 120, 60), satir);
+                } else {
+                    ui.monospace(satir);
+                }
+            }
+            if status.recoveries > 0 {
+                ui.monospace(format!("onarim     {} kez", status.recoveries));
+            }
         }
     }
 }

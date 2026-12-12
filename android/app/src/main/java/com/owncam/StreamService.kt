@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.camera2.CameraCharacteristics
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -65,6 +66,7 @@ class StreamService : Service(), CameraEncoder.Listener {
             statusJson = { buildStatusJson() },
             onCommand = { path, params -> handleCommand(path, params) }
         ).also { it.start() }
+        startHealthCheck()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -85,6 +87,13 @@ class StreamService : Service(), CameraEncoder.Listener {
         config = (intent?.getSerializableExtra(EXTRA_CONFIG) as? StreamConfig)
             ?: StreamConfig.load(this)
 
+        // Otomatik donuste olculen kural donus = cihaz yonu, ve donus
+        // kayitli. Cihaz yonu ise kayitli degildi: her yeni serviste 0'dan
+        // basliyordu. Telefon yan dururken ilk kare dik (720x1280) cikiyor,
+        // ~2 sn sonra yon okununca akis 1280x720'ye yeniden kuruluyordu - PC
+        // icin her baslangicta fazladan bir kopma. Son bilinen yonden basla.
+        if (encoder == null && config.autoRotate) deviceOrientation = config.imageRotation
+
         // startForeground'in hemen cagrilmasi gerekiyor; agir is arkada.
         startForeground(NOTIFICATION_ID, buildNotification("Baslatiliyor..."))
         lifecycle.execute { startStreaming() }
@@ -93,6 +102,7 @@ class StreamService : Service(), CameraEncoder.Listener {
 
     override fun onDestroy() {
         instance = null
+        stopHealthCheck()
         statusServer?.stop()
         statusServer = null
         // Beklemiyoruz: kapanis kilitlenirse ana is parcacigini tutmasin.
@@ -108,7 +118,10 @@ class StreamService : Service(), CameraEncoder.Listener {
 
         acquireLocks()
 
-        val tcp = TcpVideoServer(config.port) { encoder?.requestKeyFrame() }
+        val tcp = TcpVideoServer(config.port) {
+            // Bekleme modunda kodlayici yok: PC baglandi, kamerayi ac.
+            if (paused) lifecycle.execute { resumeEncoder() } else encoder?.requestKeyFrame()
+        }
         val cam = CameraEncoder(this, config, this)
         cam.presetOrientation(config.imageRotation, deviceOrientation)
         server = tcp
@@ -143,6 +156,7 @@ class StreamService : Service(), CameraEncoder.Listener {
     }
 
     private fun stopStreaming() {
+        paused = false
         stopOrientationTracking()
         stopBitrateControl()
         statsProvider = null
@@ -230,7 +244,10 @@ class StreamService : Service(), CameraEncoder.Listener {
                     lockExposure = params["exposure"]?.let { it == "1" } ?: config.lockExposure,
                     lockFocus = params["focus"]?.let { it == "1" } ?: config.lockFocus,
                     adaptiveBitrate = params["adaptive"]?.let { it == "1" }
-                        ?: config.adaptiveBitrate
+                        ?: config.adaptiveBitrate,
+                    bitRate = params["bitrate"]?.toIntOrNull()
+                        ?.coerceIn(CameraEncoder.MIN_BITRATE, MAX_BITRATE)
+                        ?: config.bitRate
                 ).let {
                     if (params["width"] != null || params["height"] != null) {
                         it.copy(bitRate = StreamConfig.defaultBitRate(it.width, it.height))
@@ -242,6 +259,12 @@ class StreamService : Service(), CameraEncoder.Listener {
                     // Yalnizca donus degistiyse akisi kesmeden gecebiliriz.
                     updated == config.copy(imageRotation = updated.imageRotation) ->
                         setRotation(updated.imageRotation)
+                    // Bit hizi kodlayiciya canli verilebiliyor; akisi kesmeye gerek yok.
+                    updated == config.copy(bitRate = updated.bitRate) -> {
+                        StreamConfig.save(this, updated)
+                        config = updated
+                        encoder?.setBitrate(updated.bitRate)
+                    }
                     else -> {
                         StreamConfig.save(this, updated)
                         lifecycle.execute { restartWith(updated) }
@@ -429,9 +452,10 @@ class StreamService : Service(), CameraEncoder.Listener {
 
         return """
         {
-          "streaming": ${cam != null},
-          "resolution": ${size(cam?.captureSize)},
-          "frame": ${size(cam?.frameSize)},
+          "streaming": ${cam != null || paused},
+          "paused": $paused,
+          "resolution": ${size(if (paused) pausedCapture else cam?.captureSize)},
+          "frame": ${size(if (paused) pausedFrame else cam?.frameSize)},
           "fps": ${config.frameRate},
           "bitrate": ${config.bitRate},
           "camera": ${q(if (config.lensFacing == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back")},
@@ -455,6 +479,10 @@ class StreamService : Service(), CameraEncoder.Listener {
           "framesDropped": ${tcp?.framesDropped?.get() ?: 0},
           "framesSkipped": ${tcp?.framesSkipped?.get() ?: 0},
           "bytesSent": ${tcp?.bytesSent?.get() ?: 0},
+          "recoveries": $recoveries,
+          "batteryTemp": ${battery.temp},
+          "batteryCurrent": ${battery.current},
+          "charging": ${battery.charging},
           "client": ${q(tcp?.clientAddress)}
         }
         """.trimIndent()
@@ -462,7 +490,7 @@ class StreamService : Service(), CameraEncoder.Listener {
 
     private fun acquireLocks() {
         val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OwnCam::stream").apply {
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, wakeLockTag()).apply {
             setReferenceCounted(false)
             acquire(WAKE_LOCK_TIMEOUT_MS)
         }
@@ -474,6 +502,19 @@ class StreamService : Service(), CameraEncoder.Listener {
             setReferenceCounted(false)
             acquire()
         }
+    }
+
+    /**
+     * Huawei'nin PowerGenie'si wake lock tutan arka plan uygulamalarini
+     * olduruyor, ama sistemin kendi konum servisinin etiketine dokunmuyor.
+     * Bilinen bir cozum (dontkillmyapp.com, Huawei): EMUI'de o etiketi
+     * kullanmak. Kilidin kendisi ayni - yalnizca adi farkli. Diger
+     * ureticilerde okunur ad kalsin.
+     */
+    private fun wakeLockTag(): String {
+        val maker = Build.MANUFACTURER.lowercase()
+        return if (maker == "huawei" || maker == "honor") "LocationManagerService"
+        else "OwnCam::stream"
     }
 
     private fun releaseLocks() {
@@ -497,10 +538,211 @@ class StreamService : Service(), CameraEncoder.Listener {
         updateNotification()
     }
 
+    // ------------------------------------------------------------- bekleme
+
+    /**
+     * PC bagli degilken kamerayi ve kodlayiciyi kapat.
+     *
+     * Eskiden PC yokken de kamera, GL ve kodlayici tam hizda calisip her kareyi
+     * cope atiyordu (`framesSkipped`: bir olcumde 10 dakikada 6078 kare).
+     * Gorusme bitip masaustu uygulamasi kapandiginda telefon uygulamasi acik
+     * kalirsa pil bunun icin tukeniyordu.
+     *
+     * Disaridan gorunen hicbir sey degismiyor: TCP sunucusu dinlemeye, durum
+     * ucu `streaming: true` ve son kare boyutunu soylemeye devam ediyor;
+     * masaustu baglaninca kamera ~1 sn'de aciliyor ve ilk kare zaten anahtar
+     * kare. Kilitler tutuluyor - telefon PC'nin yoklamasina hemen yanit
+     * verebilmeli - ama asil tuketiciler (kamera, ISP, kodlayici, 8 Mbit WiFi
+     * gonderimi) duruyor. Telefonda uygulama ekrani aciksa beklemeye girilmiyor:
+     * onizleme calissin.
+     */
+    @Volatile private var paused = false
+    @Volatile private var pausedFrame: Size? = null
+    @Volatile private var pausedCapture: Size? = null
+    private var noClientSince = 0L
+
+    private fun checkIdle() {
+        val now = SystemClock.elapsedRealtime()
+        val tcp = server
+        if (tcp == null || paused || tcp.isClientConnected || uiVisible) {
+            noClientSince = now
+            if (paused && uiVisible) lifecycle.execute { resumeEncoder() }
+            return
+        }
+        if (encoder == null || recoveryPending) return
+        if (now - noClientSince < IDLE_AFTER_MS) return
+        lifecycle.execute { pauseEncoder() }
+    }
+
+    private fun pauseEncoder() {
+        val cam = encoder ?: return
+        if (server?.isClientConnected == true || uiVisible) return
+        Log.i(TAG, "PC ${IDLE_AFTER_MS / 1000} sn'dir bagli degil, kamera beklemede")
+        pausedFrame = cam.frameSize
+        pausedCapture = cam.captureSize
+        paused = true
+        encoder = null
+        cam.stop()
+        state = state.copy(detail = "Beklemede - PC baglaninca kamera acilir")
+        updateNotification()
+    }
+
+    /**
+     * Kodlayiciyi yeniden kur. `paused` [cam.start] bitene kadar true kaliyor:
+     * durum ucu o arada `streaming: true` ve eski kare boyutunu soylesin.
+     * Aksi halde gozetmen bir an `streaming: false` ya da varsayilan boyutu
+     * gorup aliciyi yikabiliyordu.
+     */
+    private fun resumeEncoder() {
+        if (!paused || encoder != null) return
+        Log.i(TAG, "kamera aciliyor")
+        val cam = CameraEncoder(this, config, this)
+        cam.presetOrientation(config.imageRotation, deviceOrientation)
+        encoder = cam
+        noClientSince = SystemClock.elapsedRealtime()
+        cam.start()
+        paused = false
+        state = state.copy(detail = config.label)
+        updateNotification()
+    }
+
+    /** Onarim: TCP sunucusuna ve bagli PC'ye dokunmadan kodlayiciyi yenile. */
+    private fun restartEncoder() {
+        val old = encoder ?: return
+        pausedFrame = old.frameSize
+        pausedCapture = old.captureSize
+        paused = true
+        encoder = null
+        old.stop()
+        resumeEncoder()
+    }
+
+    /** Pil durumu; durum JSON'unda isinma ve tuketimi olcmek icin. */
+    private class Battery(val temp: Int, val current: Int, val charging: Boolean)
+
+    private val battery: Battery
+        get() {
+            val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val manager = getSystemService(BatteryManager::class.java)
+            return Battery(
+                // Onda bir derece, orn. 365 = 36,5 C
+                temp = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0,
+                // Uretici birimi degisebiliyor (uA ya da mA); yalnizca
+                // karsilastirma icin, ayni telefonda tutarli.
+                current = manager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0,
+                charging = (sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+            )
+        }
+
     override fun onError(message: String) {
         Log.e(TAG, message)
         state = state.copy(running = false, detail = "Hata: $message")
         updateNotification()
+        recover(encoder, message)
+    }
+
+    // ------------------------------------------------------ kendini onarma
+
+    /**
+     * Akis kendi kendine olurse yeniden kur.
+     *
+     * Eskiden bir kamera ya da kodlayici hatasi (`onDisconnected`, `onError`,
+     * `CodecException`) yalnizca bildirime "Hata" yaziyordu: servis ve
+     * bildirim yerinde duruyor, durum ucu `streaming: true` diyor, ama tek
+     * kare cikmiyordu. PC tarafi bunu ayirt edemiyor, telefonu elle yeniden
+     * baslatmak gerekiyordu. Sarjda, ekran kapali ve isinmis bir telefonda
+     * sistem kamerayi kapatabiliyor - uzun gorusmenin tam kosulu.
+     *
+     * Ikinci yol sessiz donma: hata gelmiyor ama kare de gelmiyor. Onu
+     * [checkHealth] kodlayici cikis sayacindan yakaliyor.
+     *
+     * Bekleme her denemede ikiye katlaniyor (2 sn -> 30 sn tavan): kalici bir
+     * hata (izin yok, kamera baska uygulamada) telefonu dongude yakmasin.
+     * Bir dakika sorunsuz giden akis beklemeyi sifirliyor.
+     */
+    private fun recover(failed: CameraEncoder?, reason: String) {
+        if (failed == null || recoveryPending) return
+        recoveryPending = true
+        val delay = recoveryDelayMs
+        recoveryDelayMs = (delay * 2).coerceAtMost(RECOVERY_MAX_MS)
+        Log.w(TAG, "akis bozuldu ($reason), $delay ms sonra yeniden kuruluyor")
+        healthHandler.postDelayed({
+            runCatching {
+                lifecycle.execute {
+                    recoveryPending = false
+                    // Bu arada durduruldu ya da zaten yeniden kuruldu: dokunma.
+                    if (encoder !== failed) return@execute
+                    recoveries++
+                    Log.i(TAG, "akis yeniden kuruluyor (onarim #$recoveries)")
+                    // Yalnizca kamera + kodlayici: PC'nin TCP baglantisi
+                    // kopmasin, yeni kodlayicinin SPS/PPS ve anahtar karesi
+                    // ayni baglantidan gitsin. Sunucu da olduyse hepsi.
+                    if (server?.isRunning == true) restartEncoder() else restartWith(config)
+                }
+            }.onFailure { recoveryPending = false } // servis kapaniyor
+        }, delay)
+    }
+
+    private val healthHandler = Handler(Looper.getMainLooper())
+    private var healthTick: Runnable? = null
+    private var watchedEncoder: CameraEncoder? = null
+    private var lastOutputs = 0L
+    private var lastProgressAt = 0L
+    private var healthySince = 0L
+
+    @Volatile private var recoveryPending = false
+    @Volatile private var recoveryDelayMs = RECOVERY_MIN_MS
+
+    /** Kac kez kendiliginden yeniden kuruldu; durum JSON'unda, teshis icin. */
+    @Volatile private var recoveries = 0
+
+    private fun startHealthCheck() {
+        val tick = object : Runnable {
+            override fun run() {
+                checkHealth()
+                healthHandler.postDelayed(this, HEALTH_TICK_MS)
+            }
+        }
+        healthTick = tick
+        healthHandler.postDelayed(tick, HEALTH_TICK_MS)
+    }
+
+    private fun stopHealthCheck() {
+        healthHandler.removeCallbacksAndMessages(null)
+        healthTick = null
+    }
+
+    /**
+     * Kodlayici cikis sayaci ilerliyor mu. Hata geri cagrisi gelmeden donan
+     * bir kamera ya da kodlayici yalnizca burada gorunuyor. GL atlanan hizli
+     * yolda da sayiliyor, o yuzden `cameraFrames` degil bu.
+     */
+    private fun checkHealth() {
+        checkIdle()
+        val cam = encoder
+        val now = SystemClock.elapsedRealtime()
+        if (cam == null) {
+            watchedEncoder = null
+            return
+        }
+        val outputs = cam.encoderOutputs.get()
+        if (cam !== watchedEncoder) {
+            watchedEncoder = cam
+            lastOutputs = outputs
+            lastProgressAt = now
+            healthySince = now
+            return
+        }
+        if (outputs != lastOutputs) {
+            lastOutputs = outputs
+            lastProgressAt = now
+            if (now - healthySince >= HEALTHY_RESET_MS) recoveryDelayMs = RECOVERY_MIN_MS
+            return
+        }
+        healthySince = now
+        if (now - lastProgressAt >= STALL_LIMIT_MS) {
+            recover(cam, "${STALL_LIMIT_MS / 1000} sn kare kodlanmadi")
+        }
     }
 
     // ---------------------------------------------------------------- bildirim
@@ -571,6 +813,25 @@ class StreamService : Service(), CameraEncoder.Listener {
         private const val BITRATE_UP = 1.15
         /** Yukari cikmadan once kac sakin tur beklenecegi (2 sn'lik turlar). */
         private const val BITRATE_CALM_TICKS = 5
+
+        /** PC bu kadar sure bagli degilse kamera beklemeye alinir. */
+        private const val IDLE_AFTER_MS = 20_000L
+        /** /config ile verilebilecek en yuksek bit hizi. */
+        private const val MAX_BITRATE = 20_000_000
+
+        /** Uygulama ekrani acik mi: aciksa beklemeye girilmez, onizleme calisir. */
+        @Volatile
+        var uiVisible = false
+
+        /** Saglik denetiminin araligi. */
+        private const val HEALTH_TICK_MS = 2_000L
+        /** Bu kadar sure tek kare kodlanmazsa akis donmus sayiliyor. */
+        private const val STALL_LIMIT_MS = 8_000L
+        /** Yeniden kurma beklemesi: ilk deneme ve tavan. */
+        private const val RECOVERY_MIN_MS = 2_000L
+        private const val RECOVERY_MAX_MS = 30_000L
+        /** Bu kadar sorunsuz giden akis beklemeyi sifirliyor. */
+        private const val HEALTHY_RESET_MS = 60_000L
         const val ACTION_STOP = "com.owncam.STOP"
         const val EXTRA_CONFIG = "config"
 

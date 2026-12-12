@@ -44,6 +44,8 @@ class TcpVideoServer(
     private var acceptThread: Thread? = null
     private var senderThread: Thread? = null
 
+    /** [client] ile [out] cifti birlikte degisiyor; ikisi bu kilitle okunup yaziliyor. */
+    private val clientLock = Any()
     @Volatile private var client: Socket? = null
     @Volatile private var out: OutputStream? = null
 
@@ -79,8 +81,15 @@ class TcpVideoServer(
         if (!running.compareAndSet(false, true)) return
 
         val socket = ServerSocket()
-        socket.reuseAddress = true
-        socket.bind(InetSocketAddress(port))
+        try {
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(port))
+        } catch (e: IOException) {
+            // Acilamadiysa calisiyor gorunmesin: onarim buna bakiyor.
+            runCatching { socket.close() }
+            running.set(false)
+            throw e
+        }
         serverSocket = socket
 
         acceptThread = Thread({ acceptLoop(socket) }, "owncam-accept").apply {
@@ -166,10 +175,13 @@ class TcpVideoServer(
                 newClient.tcpNoDelay = true          // Nagle kapali: gecikme > verim
                 newClient.sendBufferSize = 256 * 1024
                 newClient.keepAlive = true
-                client = newClient
-                out = BufferedOutputStream(newClient.getOutputStream(), 64 * 1024)
-                clientAddress = newClient.inetAddress?.hostAddress
-                lastWriteNanos = System.nanoTime()
+                val stream = BufferedOutputStream(newClient.getOutputStream(), 64 * 1024)
+                synchronized(clientLock) {
+                    lastWriteNanos = System.nanoTime()
+                    client = newClient
+                    out = stream
+                    clientAddress = newClient.inetAddress?.hostAddress
+                }
                 Log.i(TAG, "istemci baglandi: $clientAddress")
 
                 // Sirasi onemli: once SPS/PPS, sonra anahtar kare istegi.
@@ -178,7 +190,8 @@ class TcpVideoServer(
                 onClientConnected()
             } catch (e: IOException) {
                 Log.w(TAG, "istemci kurulamadi: ${e.message}")
-                dropClient()
+                dropClient(newClient)
+                runCatching { newClient.close() }
             }
         }
     }
@@ -190,7 +203,10 @@ class TcpVideoServer(
             } catch (e: InterruptedException) {
                 break
             }
-            val stream = out ?: continue
+            // Soket ve akis ayni istemciye ait olmali; hata olursa yalnizca
+            // **bu** istemci dusurulur.
+            val (socket, stream) = synchronized(clientLock) { client to out }
+            if (socket == null || stream == null) continue
             try {
                 pendingConfig?.let { config ->
                     pendingConfig = null
@@ -204,20 +220,38 @@ class TcpVideoServer(
                 lastWriteNanos = System.nanoTime()
             } catch (e: IOException) {
                 Log.i(TAG, "istemci koptu: ${e.message}")
-                dropClient()
+                dropClient(socket)
             }
         }
     }
 
-    private fun dropClient() {
-        runCatching { out?.close() }
-        runCatching { client?.close() }
-        out = null
-        client = null
-        clientAddress = null
+    /**
+     * Istemciyi kapat. [expected] verilirse yalnizca o hala gecerli
+     * istemciyse.
+     *
+     * Kosulsuz kapatmak bir yarisa yol aciyordu: yeni istemci baglaninca
+     * accept dongusu eskiyi kapatiyor, eskiye yazmakta olan gonderici
+     * IOException aliyor ve onun `dropClient()`'i - accept yeni istemciyi
+     * yerlestirdikten sonra calisirsa - **yeni** istemciyi kapatiyordu. PC bir
+     * kopma daha goruyor, 1,5 sn sonra tekrar baglaniyordu.
+     */
+    private fun dropClient(expected: Socket? = null) {
+        val (oldClient, oldOut) = synchronized(clientLock) {
+            if (expected != null && client !== expected) return
+            val pair = client to out
+            out = null
+            client = null
+            clientAddress = null
+            pair
+        }
+        runCatching { oldOut?.close() }
+        runCatching { oldClient?.close() }
     }
 
     val isClientConnected: Boolean get() = out != null
+
+    /** Sunucu dinlemede mi. */
+    val isRunning: Boolean get() = running.get()
 
     companion object {
         private const val TAG = "OwnCam/Tcp"
