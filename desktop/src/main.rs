@@ -10,6 +10,7 @@
 
 mod app;
 mod discovery;
+mod duyuru;
 mod model_indir;
 mod phone;
 mod photo;
