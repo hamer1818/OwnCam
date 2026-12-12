@@ -32,7 +32,7 @@ been deleted; if you find references to `owncam-desktop.py`, they are stale.
 ```bash
 cd desktop
 cargo build --release          # target/release/owncam, 10.4 MB
-cargo test                     # 54 tests
+cargo test                     # 71 tests
 cargo test seg::plan           # one module
 cargo test olcek_buyutme       # one test by name substring
 ```
@@ -509,6 +509,52 @@ throttling. Steady state is **28 fps, not 30** — that is the device's rate, no
 
 A soak with no consumer measures the wrong thing: the encoder runs but the TCP path is
 never loaded. Attach a reader (`ffmpeg … -f null -`) before drawing conclusions.
+
+**Long calls drop the connection (investigated 2026-12-12).** The desktop
+journal (`journalctl --user | grep owncam`) of a 1 h 40 min call on 2026-12-11
+shows the phone's service dying roughly every 30 minutes — 16:56, 17:31, 18:03
+— seen from the PC as `Connection refused` on :5300 (phone on the network, no
+process listening); once the phone was unreachable for 6 minutes. Conditions:
+phone **charging, screen off, getting hot**, no battery-optimisation
+exemption. The 30-minute endurance test above ran just under that interval.
+Logcat on the phone shows Huawei's **PowerGenie** acting in exactly those
+conditions (`PG_ENABLE_FAST_SLEEP` on screen-off, `thermal app_action step`
+from 37 °C). The cause was not caught in the act — the measurement was cut
+short at the user's request — so the fixes cover every candidate:
+
+- Phone killed by PowerGenie: `MainActivity.requestBatteryExemption`, wake lock
+  tagged `LocationManagerService` on Huawei/Honor (dontkillmyapp.com trick),
+  and the user must set Ayarlar > Pil > Uygulama baslatma > OwnCam to manual
+  with all three switches on. `adb shell dumpsys deviceidle whitelist +com.owncam`
+  was applied to the user's phone directly.
+- Camera/codec dying under heat with the service alive ("notification stays,
+  no picture"): `StreamService.recover` restarts the stream with 2 → 30 s
+  backoff, and `checkHealth` treats 8 s without encoder output as a failure.
+  `recoveries` in the status JSON counts these.
+- Silent dead TCP connection: ffmpeg's `tcp://` read had **no timeout** and hung
+  forever (measured against a fake server that sends then goes silent: still
+  hung after 20 s; with `-rw_timeout 5000000` it exits in 5 s). Both receivers
+  now pass it.
+- Phone changing IP: the supervisor follows mDNS to a new address after
+  `FOLLOW_AFTER_FAILURES` failed polls (`follow_target`).
+- Every service start used to emit one wrong-orientation frame size and
+  restart 2 s later; `deviceOrientation` is now seeded from the saved rotation.
+
+Verified on the phone (2026-12-12, release build): taking the camera away with
+the system camera app triggers one recovery and the **same PC connection keeps
+receiving frames** (`restartEncoder` touches only camera + codec; the first
+version restarted the TCP server too and dropped the client). Not yet verified:
+a full-length call — run a ≥ 60 min soak in the call conditions (charging,
+screen off) and watch `recoveries`, the pid and `batteryTemp`.
+
+**Power, measured with `batteryCurrent` (mA, net; negative = draining) on PC
+USB charging, screen off:** streaming ≈ −20…−150 mA, idle (`paused`) ≈ +250…+420 mA
+— the stream costs ~400 mA, so on a PC port the phone drains slowly even while
+plugged in. **Bitrate does not change it**: 8 / 4 / 2.5 Mbit gave −146 / −137 /
+−144 mA over 80 s each, i.e. noise. The cost is camera + ISP + encoder, not
+WiFi, so do not lower quality to save heat. What does help: idle mode (camera
+off when no PC for `IDLE_AFTER_MS` and the phone UI is not visible; wake-up to
+first frame 1.8 s), and not fast-charging during a call.
 
 **The pipeline can wedge — but no longer reproduces.** Frame production once stopped at ~10
 frames while the app process stayed alive. Suspected cause: the preview EGL surface is

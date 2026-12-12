@@ -345,12 +345,34 @@ fn run(
     }
 }
 
+/// Telefondan bu kadar sure tek bayt gelmezse ffmpeg cikar, dongu yeniden
+/// baglanir.
+///
+/// Bu olmadan ffmpeg'in `tcp://` okumasi **sonsuza kadar** bekliyordu: WiFi
+/// bir an kesilip telefon soketi kapattiginda (telefon 3 sn yazamazsa
+/// istemciyi dusuruyor) FIN paketi kaybolursa bu taraf olu bir baglantida
+/// asili kaliyor, gozetmen de kare boyutu degismedigi icin aliciyi hic
+/// yenilemiyordu. Telefonun kendi esiginden (3 sn) biraz uzun.
+///
+/// Olculdu: biraz H.264 gonderip susan (soketi kapatmayan) sahte bir
+/// sunucuya karsi zaman asimsiz ffmpeg 20 sn sonra hala asiliydi; bununla
+/// 5 sn'de "Connection timed out" ile cikiyor.
+pub const READ_TIMEOUT_MICROS: u32 = 5_000_000;
+
 /// Telefondan gelen H.264'u cozen surec.
 fn spawn_decoder(
     config: &ReceiverConfig,
     sink: Option<&dyn Sink>,
     with_effects: bool,
 ) -> std::io::Result<Child> {
+    decoder_command(config, sink, with_effects)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+}
+
+fn decoder_command(config: &ReceiverConfig, sink: Option<&dyn Sink>, with_effects: bool) -> Command {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"])
         // Gecikme icin: ffmpeg'in ic tamponunu ve akis analizini kapat
@@ -365,6 +387,8 @@ fn spawn_decoder(
         .args(["-max_delay", "0"])
         // Ham Annex-B'de zaman damgasi yok; kare hizini demuxer'a soyle
         .args(["-r", &config.fps.to_string()])
+        // Giris secenegi: `-i`'den once gelmek zorunda.
+        .args(["-rw_timeout", &READ_TIMEOUT_MICROS.to_string()])
         .args(["-f", "h264"])
         .args([
             "-i",
@@ -398,11 +422,7 @@ fn spawn_decoder(
             .args(["-pix_fmt", "rgba"])
             .args(["-f", "rawvideo", "-"]);
     }
-
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .spawn()
+    cmd
 }
 
 /// Islenmis kareleri sanal kameraya yazan surec.
@@ -504,6 +524,26 @@ mod tests {
             let (w, h) = config(frame).preview_size();
             assert_eq!(w % 2, 0, "{frame:?} -> {w}x{h}");
             assert_eq!(h % 2, 0, "{frame:?} -> {w}x{h}");
+        }
+    }
+
+    /// Okuma zaman asimi giris secenegi olmali: `-i`'den sonra gelirse ffmpeg
+    /// onu cikisa uygular ve olu baglantida yine sonsuza kadar bekler.
+    #[test]
+    fn okuma_zaman_asimi_giristen_once() {
+        for effects in [false, true] {
+            let cmd = decoder_command(&config((1280, 720)), None, effects);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let timeout = args.iter().position(|a| a == "-rw_timeout");
+            let input = args.iter().position(|a| a == "-i");
+            assert!(
+                matches!((timeout, input), (Some(t), Some(i)) if t < i),
+                "efekt {effects}: {args:?}"
+            );
+            assert_eq!(args[timeout.unwrap() + 1], READ_TIMEOUT_MICROS.to_string());
         }
     }
 

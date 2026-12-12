@@ -55,6 +55,11 @@ resolve_host() {
 #   max_delay 0 + avioflags direct : ara tamponlama yok
 # Bunlar olmadan ffmpeg tek basina 500 ms+ ekler.
 #
+# `-rw_timeout 5000000`: 5 sn tek bayt gelmezse cik ki dongu yeniden baglansin.
+# Olmadan WiFi bir an kesilip telefonun FIN paketi kaybolursa ffmpeg olu
+# baglantida sonsuza kadar bekliyordu (sahte sunucuyla olculdu: 20 sn sonra
+# hala asili; zaman asimiyla 5 sn'de cikiyor).
+#
 # Giristeki `-r $FPS`: ham Annex-B akisinda hic zaman damgasi yok, her kare
 # DTS=0 ile geliyor ve ffmpeg saniyede 30 satir "Non-monotonic DTS" uyarisi
 # basiyordu. Demuxer'a kare hizini soyleyince damgalar duzgun artiyor.
@@ -70,6 +75,7 @@ run_stream() {
         -analyzeduration 0 \
         -max_delay 0 \
         -r "$FPS" \
+        -rw_timeout 5000000 \
         -f h264 -i "tcp://${host}:${port}" \
         -fps_mode passthrough \
         -pix_fmt yuv420p \

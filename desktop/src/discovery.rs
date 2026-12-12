@@ -47,6 +47,13 @@ impl Discovery {
         self.found.lock().unwrap().clone()
     }
 
+    /// Gozetmenin is parcacigina verilecek bakis: bulunan adresler, en eski
+    /// once. Arayuz dongusunden bagimsiz okunabilsin diye ayri bir kapanis.
+    pub fn hosts_fn(&self) -> impl Fn() -> Vec<String> + Send + 'static {
+        let found = self.found.clone();
+        move || found.lock().unwrap().iter().map(|f| f.host.clone()).collect()
+    }
+
     /// Bulunan ilk telefon; uygulama acilisinda otomatik baglanmak icin.
     pub fn first(&self) -> Option<String> {
         self.found.lock().unwrap().first().map(|f| f.host.clone())

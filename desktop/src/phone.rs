@@ -48,6 +48,14 @@ pub struct Status {
     pub frames_skipped: u64,
     pub bytes_sent: u64,
     pub client: Option<String>,
+    /// PC bagli degilken telefon kamerayi kapatiyor; baglaninca aciliyor.
+    pub paused: bool,
+    /// Akisin kendiliginden yeniden kuruldugu sayi (kamera/kodlayici hatasi).
+    pub recoveries: u64,
+    /// Pil sicakligi, onda bir derece. 0 ise telefon eski surum.
+    pub battery_temp: i32,
+    pub battery_current: i32,
+    pub charging: bool,
 }
 
 impl Status {

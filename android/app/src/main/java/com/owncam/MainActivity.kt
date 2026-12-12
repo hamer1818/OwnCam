@@ -1,6 +1,7 @@
 package com.owncam
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -8,6 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.net.Uri
+import android.provider.Settings
 import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -52,6 +56,31 @@ class MainActivity : AppCompatActivity() {
         applyScreenOrientation()
         setContentView(buildUi())
         if (ensurePermissions()) startStreamIfNeeded()
+        requestBatteryExemption()
+    }
+
+    /**
+     * Pil optimizasyonundan muafiyet iste (sistem bir kez soruyor).
+     *
+     * Uzun gorusmelerde servis ~30 dakikada bir oluyordu (2026-12-11 gunlugu:
+     * 16:56, 17:31, 18:03 - PC tarafinda :5300 "Connection refused"). Telefon
+     * sarjda, ekran kapali ve isiniyordu; Huawei'nin PowerGenie'si tam bu
+     * durumda (ekran kapaninca `PG_ENABLE_FAST_SLEEP`, isindikca
+     * `thermal app_action` adimlari - logcat'te goruldu) arka plandaki agir
+     * uygulamalari kapatiyor. Muafiyet yoksa on plan servisi de korunmuyor.
+     *
+     * Huawei'de bu yetmiyor: Ayarlar > Pil > Uygulama baslatma > OwnCam
+     * "elle yonet" ve uc anahtar acik olmali. O ayara uygulama dokunamiyor.
+     */
+    private fun requestBatteryExemption() {
+        val power = getSystemService(PowerManager::class.java) ?: return
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$packageName"))
+            )
+        }
     }
 
     /**
@@ -73,10 +102,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Beklemedeyse servis bunu gorup kamerayi acar (saglik denetimi, 2 sn).
+        StreamService.uiVisible = true
         handler.post(refresh)
     }
 
     override fun onPause() {
+        StreamService.uiVisible = false
         handler.removeCallbacks(refresh)
         StreamService.attachPreview(null, 0, 0)
         previewAttached = false
